@@ -1,3 +1,19 @@
+export function makeEmptyUsageProgressBar(width = 16): string {
+  return '░'.repeat(Math.max(0, width));
+}
+
+export function makeEmptySliderBar(width = 10): string {
+  return '─'.repeat(Math.max(0, width));
+}
+
+export function makeEmptyLineProgressBar(width = 10): string {
+  return '─'.repeat(Math.max(0, width));
+}
+
+export function makeEmptyFineProgressBar(width = 15): string {
+  return '·'.repeat(Math.max(0, width));
+}
+
 export function makeUsageProgressBar(percentage: number, width = 16): string {
   const clamped = Math.min(100, Math.max(0, percentage));
   const filled = Math.round((clamped / 100) * width);

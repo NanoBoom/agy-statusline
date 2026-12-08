@@ -8,7 +8,7 @@ import type {
   WidgetItem,
 } from '../types/Widget';
 import { PREVIEW_DATA } from './shared/preview-data';
-import { formatRawOrLabeledValue } from './shared/raw-or-labeled';
+import { PLACEHOLDER_VALUE, formatRawOrLabeledValue } from './shared/raw-or-labeled';
 
 function toFishStyle(dir: string): string {
   return dir.replace(/(^|[\\/])([^\\/]+)(?=[\\/])/g, (_, sep: string, part: string) => {
@@ -136,7 +136,9 @@ export class TerminalWidthWidget implements Widget {
   getEditorDisplay(): WidgetEditorDisplay { return { displayText: this.getDisplayName() }; }
   render(item: WidgetItem, context: RenderContext): string | null {
     const w = context.terminalWidth ?? context.data?.terminal_width;
-    if (typeof w !== 'number' || !Number.isFinite(w) || w <= 0) return null;
+    if (typeof w !== 'number' || !Number.isFinite(w) || w <= 0) {
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), PLACEHOLDER_VALUE);
+    }
     return formatRawOrLabeledValue(item, this.getLabelPrefix(), String(w));
   }
 }
@@ -167,9 +169,13 @@ export class FreeMemoryWidget implements Widget {
     const free = os.freemem();
     const total = os.totalmem();
     const val =
-      item.metadata?.unit === 'percent' && total > 0
-        ? `${Math.round((free / total) * 100)}%`
-        : `${(free / 1024 ** 3).toFixed(1)}GB`;
+      item.metadata?.unit === 'percent'
+        ? (Number.isFinite(free) && Number.isFinite(total) && total > 0
+            ? `${Math.round((free / total) * 100)}%`
+            : `${PLACEHOLDER_VALUE}%`)
+        : (Number.isFinite(free)
+            ? `${(free / 1024 ** 3).toFixed(1)}GB`
+            : `${PLACEHOLDER_VALUE}GB`);
     return formatRawOrLabeledValue(item, this.getLabelPrefix(), val);
   }
 }

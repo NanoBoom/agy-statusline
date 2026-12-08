@@ -619,16 +619,16 @@ describe('transcript & widget fallback regressions', () => {
       context_window: { total_input_tokens: 5000, total_output_tokens: 1000 },
     };
 
-    // When tokenSpeed is explicitly null without cost.total_duration_ms, return null (wait for real measurement)
+    // When tokenSpeed is explicitly null without cost.total_duration_ms, render placeholder (wait for real measurement)
     expect(
       outWidget.render(
         { id: '1', type: 'output-speed' },
         { data, sessionDurationMs: 100_000, tokenSpeed: null },
         DEFAULT_SETTINGS,
       ),
-    ).toBeNull();
+    ).toBe('Out: -- tok/s');
 
-    // When tokenSpeed has outputTps but inputTps is null, input-speed returns null instead of decaying average
+    // When tokenSpeed has outputTps but inputTps is null, input-speed renders placeholder instead of decaying average
     expect(
       inWidget.render(
         { id: '2', type: 'input-speed' },
@@ -639,7 +639,7 @@ describe('transcript & widget fallback regressions', () => {
         },
         DEFAULT_SETTINGS,
       ),
-    ).toBeNull();
+    ).toBe('In: -- tok/s');
 
     // When cost.total_duration_ms is explicitly provided, fallback is allowed
     expect(

@@ -17,8 +17,21 @@ import {
 import { formatDurationMs, getSessionDurationMs } from '../utils/transcript';
 import { isHidden } from './shared/hideable';
 import { PREVIEW_DATA } from './shared/preview-data';
-import { makeLineProgressBar, makeSliderBar, makeUsageProgressBar } from './shared/progress-bar';
-import { formatRawOrLabeledValue } from './shared/raw-or-labeled';
+import {
+  makeEmptyLineProgressBar,
+  makeEmptySliderBar,
+  makeEmptyUsageProgressBar,
+  makeLineProgressBar,
+  makeSliderBar,
+  makeUsageProgressBar,
+} from './shared/progress-bar';
+import { PLACEHOLDER_VALUE, formatRawOrLabeledValue } from './shared/raw-or-labeled';
+
+function formatQuotaPlaceholder(display: string, includePercentWhenText: boolean): string {
+  if (display === 'progress') return `${makeEmptyUsageProgressBar(16)} ${PLACEHOLDER_VALUE}%`;
+  if (display === 'progress-short') return `${makeEmptyUsageProgressBar(8)} ${PLACEHOLDER_VALUE}%`;
+  return includePercentWhenText ? `${PLACEHOLDER_VALUE}%` : PLACEHOLDER_VALUE;
+}
 
 function formatCountdownSeconds(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
@@ -69,11 +82,17 @@ export class QuotaWidget implements Widget {
   }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const quota = context.isPreview ? PREVIEW_DATA.quota : context.data?.quota;
-    if (!quota || typeof quota !== 'object') return null;
+    const display = item.metadata?.display ?? 'percent';
+    if (!quota || typeof quota !== 'object') {
+      return formatRawOrLabeledValue(
+        item,
+        this.getLabelPrefix(item),
+        formatQuotaPlaceholder(display, false),
+      );
+    }
 
     const bucketFilter = item.metadata?.bucket;
     const inverse = item.metadata?.inverse === 'true';
-    const display = item.metadata?.display ?? 'percent';
     const pctFmt = resolveNumberFormat('percent', item, settings);
     const countFmt = resolveNumberFormat('count', item, settings);
 
@@ -102,7 +121,13 @@ export class QuotaWidget implements Widget {
       }
     }
 
-    if (parts.length === 0) return null;
+    if (parts.length === 0) {
+      return formatRawOrLabeledValue(
+        item,
+        this.getLabelPrefix(item),
+        formatQuotaPlaceholder(display, false),
+      );
+    }
     return formatRawOrLabeledValue(item, this.getLabelPrefix(item), parts.join(' / '));
   }
 }
@@ -226,15 +251,15 @@ abstract class ScopedQuotaWidget implements Widget {
   }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const quota = context.isPreview ? PREVIEW_DATA.quota : context.data?.quota;
-    if (!quota || typeof quota !== 'object') return null;
+    const display = item.metadata?.display ?? 'percent';
+    const bucket = quota && typeof quota === 'object' ? findQuotaBucket(quota, this.getSlot()) : null;
+    const value = bucket ? formatSingleQuotaBucketValue(bucket, item, settings) : null;
 
-    const bucket = findQuotaBucket(quota, this.getSlot());
-    if (!bucket) return null;
-
-    const value = formatSingleQuotaBucketValue(bucket, item, settings);
-    if (value === null) return null;
-
-    return formatRawOrLabeledValue(item, this.getLabelPrefix(item), value);
+    return formatRawOrLabeledValue(
+      item,
+      this.getLabelPrefix(item),
+      value ?? formatQuotaPlaceholder(display, true),
+    );
   }
 }
 
@@ -286,7 +311,9 @@ export class QuotaResetTimerWidget implements Widget {
   }
   render(item: WidgetItem, context: RenderContext): string | null {
     const quota = context.isPreview ? PREVIEW_DATA.quota : context.data?.quota;
-    if (!quota || typeof quota !== 'object') return null;
+    if (!quota || typeof quota !== 'object') {
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), PLACEHOLDER_VALUE);
+    }
 
     const bucketFilter = item.metadata?.bucket;
     const entries = Object.entries(quota).filter(([k]) => !bucketFilter || k === bucketFilter);
@@ -304,7 +331,7 @@ export class QuotaResetTimerWidget implements Widget {
         }
       }
     }
-    return null;
+    return formatRawOrLabeledValue(item, this.getLabelPrefix(), PLACEHOLDER_VALUE);
   }
 }
 
@@ -321,7 +348,9 @@ export class SessionCostWidget implements Widget {
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const cost = context.isPreview ? PREVIEW_DATA.cost : context.data?.cost;
     const usd = cost?.total_usd ?? cost?.total_cost_usd;
-    if (typeof usd !== 'number' || !Number.isFinite(usd)) return null;
+    if (typeof usd !== 'number' || !Number.isFinite(usd)) {
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), `$${PLACEHOLDER_VALUE}`);
+    }
     const fmt = resolveNumberFormat('currency', item, settings);
     const formatted = formatCurrency(usd, fmt, 4);
     const prefix = cost?.estimated ? '~' : '';
@@ -345,7 +374,9 @@ export class SubagentCostWidget implements Widget {
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const cost = context.isPreview ? PREVIEW_DATA.cost : context.data?.cost;
     const usd = cost?.subagent_usd;
-    if (typeof usd !== 'number' || !Number.isFinite(usd)) return null;
+    if (typeof usd !== 'number' || !Number.isFinite(usd)) {
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), `$${PLACEHOLDER_VALUE}`);
+    }
     if (!context.isPreview && usd === 0 && isHidden(item, 'zero', this.getHideableStates())) return null;
     const fmt = resolveNumberFormat('currency', item, settings);
     return formatRawOrLabeledValue(item, this.getLabelPrefix(), formatCurrency(usd, fmt, 4));
@@ -365,7 +396,9 @@ export class SessionClockWidget implements Widget {
     const ms = context.isPreview
       ? (PREVIEW_DATA.cost?.total_duration_ms ?? 1512000)
       : (context.sessionDurationMs ?? getSessionDurationMs(context.data));
-    if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
+    if (typeof ms !== 'number' || !Number.isFinite(ms)) {
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), PLACEHOLDER_VALUE);
+    }
     return formatRawOrLabeledValue(item, this.getLabelPrefix(), formatDurationMs(ms));
   }
 }
@@ -386,8 +419,9 @@ export class SessionCostRateWidget implements Widget {
     const ms = context.isPreview
       ? (PREVIEW_DATA.cost?.total_duration_ms ?? 1512000)
       : (context.sessionDurationMs ?? getSessionDurationMs(context.data));
-    if (typeof usd !== 'number' || !Number.isFinite(usd)) return null;
-    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 60_000) return null;
+    if (typeof usd !== 'number' || !Number.isFinite(usd) || typeof ms !== 'number' || !Number.isFinite(ms) || ms < 60_000) {
+      return formatRawOrLabeledValue(item, '', `$${PLACEHOLDER_VALUE}/hr`);
+    }
     const perHour = usd / (ms / 3_600_000);
     const fmt = resolveNumberFormat('currency', item, settings);
     return formatRawOrLabeledValue(item, '', `${formatCurrency(perHour, fmt, 2)}/hr`);
@@ -431,27 +465,34 @@ export class QuotaBarWidget implements Widget {
   }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const quota = context.isPreview ? PREVIEW_DATA.quota : context.data?.quota;
-    if (!quota || typeof quota !== 'object') return null;
     const bucketFilter = item.metadata?.bucket;
     const inverse = item.metadata?.inverse === 'true';
     const mode = item.metadata?.display ?? 'progress-short';
     const pctFmt = resolveNumberFormat('percent', item, settings);
 
-    for (const [key, bucket] of Object.entries(quota)) {
-      if (bucketFilter && key !== bucketFilter) continue;
-      if (!bucket || typeof bucket.remaining_fraction !== 'number' || !Number.isFinite(bucket.remaining_fraction)) {
-        continue;
+    if (quota && typeof quota === 'object') {
+      for (const [key, bucket] of Object.entries(quota)) {
+        if (bucketFilter && key !== bucketFilter) continue;
+        if (!bucket || typeof bucket.remaining_fraction !== 'number' || !Number.isFinite(bucket.remaining_fraction)) {
+          continue;
+        }
+        const remPct = Math.min(100, Math.max(0, bucket.remaining_fraction * 100));
+        const pct = inverse ? Math.max(0, 100 - remPct) : remPct;
+        const pctText = formatPercent(pct, pctFmt, 1);
+        const bar =
+          mode === 'progress' ? makeUsageProgressBar(pct, 16) :
+          mode === 'slider' ? makeSliderBar(pct, 10) :
+          mode === 'line' ? makeLineProgressBar(pct, 10) :
+          makeUsageProgressBar(pct, 8);
+        return formatRawOrLabeledValue(item, this.getLabelPrefix(item), `${key} ${bar} ${pctText}`);
       }
-      const remPct = Math.min(100, Math.max(0, bucket.remaining_fraction * 100));
-      const pct = inverse ? Math.max(0, 100 - remPct) : remPct;
-      const pctText = formatPercent(pct, pctFmt, 1);
-      const bar =
-        mode === 'progress' ? makeUsageProgressBar(pct, 16) :
-        mode === 'slider' ? makeSliderBar(pct, 10) :
-        mode === 'line' ? makeLineProgressBar(pct, 10) :
-        makeUsageProgressBar(pct, 8);
-      return formatRawOrLabeledValue(item, this.getLabelPrefix(item), `${key} ${bar} ${pctText}`);
     }
-    return null;
+
+    const emptyBar =
+      mode === 'progress' ? makeEmptyUsageProgressBar(16) :
+      mode === 'slider' ? makeEmptySliderBar(10) :
+      mode === 'line' ? makeEmptyLineProgressBar(10) :
+      makeEmptyUsageProgressBar(8);
+    return formatRawOrLabeledValue(item, this.getLabelPrefix(item), `${emptyBar} ${PLACEHOLDER_VALUE}%`);
   }
 }

@@ -10,7 +10,7 @@ import { getGitData } from '../utils/git';
 import { formatCount, resolveNumberFormat } from '../utils/number-format';
 import { getHideModifierText, isHidden } from './shared/hideable';
 import { PREVIEW_GIT } from './shared/preview-data';
-import { formatRawOrLabeledValue } from './shared/raw-or-labeled';
+import { PLACEHOLDER_VALUE, formatRawOrLabeledValue } from './shared/raw-or-labeled';
 
 function resolveGit(
   context: RenderContext,
@@ -59,6 +59,9 @@ export class GitChangesWidget implements Widget {
   render(item: WidgetItem, context: RenderContext): string | null {
     const git = resolveGit(context, { needChanges: true });
     if (!git.isGitRepo) return isHidden(item, 'no-git', ZERO_HIDE) ? null : 'no git';
+    if (git.insertions === undefined && git.deletions === undefined) {
+      return `+${PLACEHOLDER_VALUE} −${PLACEHOLDER_VALUE}`;
+    }
     const ins = git.insertions ?? 0;
     const del = git.deletions ?? 0;
     if (ins === 0 && del === 0) {
@@ -81,7 +84,12 @@ export class GitInsertionsWidget implements Widget {
   getEditorDisplay(): WidgetEditorDisplay { return { displayText: this.getDisplayName() }; }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const git = resolveGit(context, { needChanges: true });
-    if (!git.isGitRepo || git.insertions === undefined) return null;
+    if (!git.isGitRepo) {
+      return isHidden(item, 'no-git', ZERO_HIDE) ? null : formatRawOrLabeledValue(item, '+', PLACEHOLDER_VALUE);
+    }
+    if (typeof git.insertions !== 'number' || !Number.isFinite(git.insertions)) {
+      return formatRawOrLabeledValue(item, '+', PLACEHOLDER_VALUE);
+    }
     if (git.insertions === 0 && isHidden(item, 'zero', ZERO_HIDE)) return null;
     return formatRawOrLabeledValue(item, '+', formatCount(git.insertions, resolveNumberFormat('count', item, settings)));
   }
@@ -100,7 +108,12 @@ export class GitDeletionsWidget implements Widget {
   getEditorDisplay(): WidgetEditorDisplay { return { displayText: this.getDisplayName() }; }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const git = resolveGit(context, { needChanges: true });
-    if (!git.isGitRepo || git.deletions === undefined) return null;
+    if (!git.isGitRepo) {
+      return isHidden(item, 'no-git', ZERO_HIDE) ? null : formatRawOrLabeledValue(item, '−', PLACEHOLDER_VALUE);
+    }
+    if (typeof git.deletions !== 'number' || !Number.isFinite(git.deletions)) {
+      return formatRawOrLabeledValue(item, '−', PLACEHOLDER_VALUE);
+    }
     if (git.deletions === 0 && isHidden(item, 'zero', ZERO_HIDE)) return null;
     return formatRawOrLabeledValue(item, '−', formatCount(git.deletions, resolveNumberFormat('count', item, settings)));
   }
@@ -176,9 +189,13 @@ function makeGitCountWidget(
     getEditorDisplay(): WidgetEditorDisplay { return { displayText: displayName }; }
     render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
       const git = resolveGit(context, { needChanges: false });
-      if (!git.isGitRepo) return null;
+      if (!git.isGitRepo) {
+        return isHidden(item, 'no-git', ZERO_HIDE) ? null : formatRawOrLabeledValue(item, label, PLACEHOLDER_VALUE);
+      }
       const val = git[field];
-      if (typeof val !== 'number') return null;
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        return formatRawOrLabeledValue(item, label, PLACEHOLDER_VALUE);
+      }
       if (val === 0 && isHidden(item, 'zero', ZERO_HIDE)) return null;
       return formatRawOrLabeledValue(item, label, formatCount(val, resolveNumberFormat('count', item, settings)));
     }
@@ -230,7 +247,15 @@ export class GitAheadBehindWidget implements Widget {
   getEditorDisplay(): WidgetEditorDisplay { return { displayText: this.getDisplayName() }; }
   render(item: WidgetItem, context: RenderContext): string | null {
     const git = resolveGit(context, { needAheadBehind: true, needChanges: false });
-    if (!git.isGitRepo || git.ahead == null || git.behind == null) return null;
+    if (!git.isGitRepo) {
+      return isHidden(item, 'no-git', ZERO_HIDE) ? null : PLACEHOLDER_VALUE;
+    }
+    if (
+      typeof git.ahead !== 'number' || !Number.isFinite(git.ahead) ||
+      typeof git.behind !== 'number' || !Number.isFinite(git.behind)
+    ) {
+      return PLACEHOLDER_VALUE;
+    }
     if (git.ahead === 0 && git.behind === 0 && isHidden(item, 'zero', ZERO_HIDE)) return null;
     const parts: string[] = [];
     if (git.ahead > 0) parts.push(`↑${git.ahead}`);

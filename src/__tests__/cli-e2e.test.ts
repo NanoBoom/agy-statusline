@@ -192,6 +192,36 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
     expect(lockedOut).toBe(liveOut);
   });
 
+  it('renders placeholders for uncalculated widgets on a cold empty payload', () => {
+    const dir = tmpDir();
+    fs.writeFileSync(
+      path.join(dir, 'plugin.json'),
+      JSON.stringify({
+        version: 4,
+        lines: [
+          [
+            { id: '1', type: 'session-clock' },
+            { id: '2', type: 'separator' },
+            { id: '3', type: 'context-bar', metadata: { display: 'progress-short' } },
+            { id: '4', type: 'separator' },
+            { id: '5', type: 'cache-hit-rate' },
+            { id: '6', type: 'separator' },
+            { id: '7', type: 'output-speed' },
+            { id: '8', type: 'separator' },
+            { id: '9', type: 'gemini-5h-quota' },
+            { id: '10', type: 'separator' },
+            { id: '11', type: 'gemini-weekly-quota' },
+          ],
+        ],
+      }),
+    );
+
+    const out = runCli(dir, ['render'], '{}').trim();
+    expect(out).toBe(
+      '⏱ -- | Context: ░░░░░░░░░░ --% | Cache Hit: --% | Out: -- tok/s | Gemini 5h: --% | Gemini Weekly: --%',
+    );
+  });
+
   it('keeps React and Ink out of the entry dist/agy-statusline.js render chunk', () => {
     const entryBundle = fs.readFileSync(path.join(rootDir, 'dist', 'agy-statusline.js'), 'utf8');
     expect(entryBundle).not.toMatch(/from\s+["']ink["']/);

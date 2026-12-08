@@ -13,7 +13,7 @@ import { getColorLevelString } from '../types/ColorLevel';
 import { formatCount, resolveNumberFormat } from '../utils/number-format';
 import { getHideModifierText, isHidden, toggleHideState } from './shared/hideable';
 import { PREVIEW_DATA } from './shared/preview-data';
-import { formatRawOrLabeledValue } from './shared/raw-or-labeled';
+import { PLACEHOLDER_VALUE, formatRawOrLabeledValue } from './shared/raw-or-labeled';
 
 const STATE_LABELS: Record<string, { label: string; icon: string; color: string }> = {
   idle: { label: 'READY', icon: '●', color: 'brightGreen' },
@@ -288,7 +288,9 @@ export class PendingInputWidget implements Widget {
   }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const count = context.isPreview ? PREVIEW_DATA.pending_input_count : context.data?.pending_input_count;
-    if (typeof count !== 'number' || !Number.isFinite(count)) return null;
+    if (typeof count !== 'number' || !Number.isFinite(count)) {
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), PLACEHOLDER_VALUE);
+    }
     if (!context.isPreview && count === 0 && isHidden(item, 'zero', this.getHideableStates())) return null;
     const fmt = resolveNumberFormat('count', item, settings);
     return formatRawOrLabeledValue(item, this.getLabelPrefix(), formatCount(count, fmt));
@@ -312,7 +314,9 @@ export class TaskCountWidget implements Widget {
   }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const count = context.isPreview ? PREVIEW_DATA.task_count : context.data?.task_count;
-    if (typeof count !== 'number' || !Number.isFinite(count)) return null;
+    if (typeof count !== 'number' || !Number.isFinite(count)) {
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), PLACEHOLDER_VALUE);
+    }
     if (!context.isPreview && count === 0 && isHidden(item, 'zero', this.getHideableStates())) return null;
     const fmt = resolveNumberFormat('count', item, settings);
     return formatRawOrLabeledValue(item, this.getLabelPrefix(), formatCount(count, fmt));
@@ -346,12 +350,15 @@ export class SubagentsWidget implements Widget {
   }
   render(item: WidgetItem, context: RenderContext): string | null {
     const list = context.isPreview ? PREVIEW_DATA.subagents : context.data?.subagents;
-    if (!Array.isArray(list)) return null;
+    const mode = item.metadata?.display ?? 'running';
+    if (!Array.isArray(list)) {
+      const placeholder = mode === 'running-total' ? `${PLACEHOLDER_VALUE}/${PLACEHOLDER_VALUE}` : PLACEHOLDER_VALUE;
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), placeholder);
+    }
     const running = list.filter((s) => s?.status === 'running');
     if (!context.isPreview && running.length === 0 && isHidden(item, 'zero', this.getHideableStates())) {
       return null;
     }
-    const mode = item.metadata?.display ?? 'running';
     let value: string;
     if (mode === 'running-total') {
       value = `${running.length}/${list.length}`;
@@ -381,7 +388,9 @@ export class ArtifactsWidget implements Widget {
   }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
     const count = context.isPreview ? PREVIEW_DATA.artifact_count : context.data?.artifact_count;
-    if (typeof count !== 'number' || !Number.isFinite(count)) return null;
+    if (typeof count !== 'number' || !Number.isFinite(count)) {
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), PLACEHOLDER_VALUE);
+    }
     if (!context.isPreview && count === 0 && isHidden(item, 'zero', this.getHideableStates())) return null;
     const fmt = resolveNumberFormat('count', item, settings);
     return formatRawOrLabeledValue(item, this.getLabelPrefix(), formatCount(count, fmt));

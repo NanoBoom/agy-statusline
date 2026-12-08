@@ -2,7 +2,7 @@ import type { JjContextData, RenderContext } from '../types/RenderContext';
 import type { Widget, WidgetEditorDisplay, WidgetItem } from '../types/Widget';
 import { getJjData } from '../utils/jj';
 import { PREVIEW_JJ } from './shared/preview-data';
-import { formatRawOrLabeledValue } from './shared/raw-or-labeled';
+import { PLACEHOLDER_VALUE, formatRawOrLabeledValue } from './shared/raw-or-labeled';
 
 function resolveJj(context: RenderContext): JjContextData {
   if (context.isPreview) return PREVIEW_JJ;
@@ -52,6 +52,9 @@ export class JjChangesWidget implements Widget {
   render(_item: WidgetItem, context: RenderContext): string | null {
     const jj = resolveJj(context);
     if (!jj.isJjRepo) return null;
+    if (jj.insertions === undefined && jj.deletions === undefined) {
+      return `+${PLACEHOLDER_VALUE} −${PLACEHOLDER_VALUE}`;
+    }
     const ins = jj.insertions ?? 0;
     const del = jj.deletions ?? 0;
     if (ins === 0 && del === 0) return null;
@@ -70,7 +73,11 @@ export class JjInsertionsWidget implements Widget {
   getEditorDisplay(): WidgetEditorDisplay { return { displayText: this.getDisplayName() }; }
   render(item: WidgetItem, context: RenderContext): string | null {
     const jj = resolveJj(context);
-    if (!jj.isJjRepo || !jj.insertions) return null;
+    if (!jj.isJjRepo) return null;
+    if (typeof jj.insertions !== 'number' || !Number.isFinite(jj.insertions)) {
+      return formatRawOrLabeledValue(item, '+', PLACEHOLDER_VALUE);
+    }
+    if (jj.insertions === 0) return null;
     return formatRawOrLabeledValue(item, '+', String(jj.insertions));
   }
 }
@@ -86,7 +93,11 @@ export class JjDeletionsWidget implements Widget {
   getEditorDisplay(): WidgetEditorDisplay { return { displayText: this.getDisplayName() }; }
   render(item: WidgetItem, context: RenderContext): string | null {
     const jj = resolveJj(context);
-    if (!jj.isJjRepo || !jj.deletions) return null;
+    if (!jj.isJjRepo) return null;
+    if (typeof jj.deletions !== 'number' || !Number.isFinite(jj.deletions)) {
+      return formatRawOrLabeledValue(item, '−', PLACEHOLDER_VALUE);
+    }
+    if (jj.deletions === 0) return null;
     return formatRawOrLabeledValue(item, '−', String(jj.deletions));
   }
 }

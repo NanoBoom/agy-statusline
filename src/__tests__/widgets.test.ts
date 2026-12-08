@@ -331,8 +331,8 @@ describe('Antigravity, Context, Quota, Workspace & Custom Widgets', () => {
     };
     expect(renderOne('gemini-5h-quota', edgeCtx)).toBe('Gemini 5h: disabled');
     expect(renderOne('gemini-weekly-quota', edgeCtx)).toBe('Gemini Weekly: 1200');
-    expect(renderOne('other-5h-quota', edgeCtx)).toBeNull();
-    expect(renderOne('other-weekly-quota', edgeCtx)).toBeNull();
+    expect(renderOne('other-5h-quota', edgeCtx)).toBe('Other 5h: --%');
+    expect(renderOne('other-weekly-quota', edgeCtx)).toBe('Other Weekly: --%');
 
     // Fallback matching & bare 'weekly' exclusion
     const fallbackCtx: RenderContext = {
@@ -353,7 +353,7 @@ describe('Antigravity, Context, Quota, Workspace & Custom Widgets', () => {
         },
       },
     };
-    expect(renderOne('other-weekly-quota', bareWeeklyCtx)).toBeNull();
+    expect(renderOne('other-weekly-quota', bareWeeklyCtx)).toBe('Other Weekly: --%');
 
     // Preview mode renders all 4 split widgets
     expect(renderOne('gemini-5h-quota', { isPreview: true })).toBe('Gemini 5h: 72%');
@@ -398,5 +398,131 @@ describe('Antigravity, Context, Quota, Workspace & Custom Widgets', () => {
       displayText: 'Gemini 5h Quota',
       modifierText: '(progress, used)',
     });
+  });
+
+  it('renders placeholders for numeric and calculated widgets when values are unavailable while preserving hide states', () => {
+    const emptyCtx: RenderContext = { data: {}, sessionDurationMs: null, tokenSpeed: null };
+
+    // Context & Tokens
+    expect(renderOne('context-percentage', emptyCtx)).toBe('Ctx: --%');
+    expect(renderOne('context-percentage', emptyCtx, { metadata: { inverse: 'true' } })).toBe('Ctx Left: --%');
+    expect(renderOne('context-percentage', emptyCtx, { rawValue: true })).toBe('--%');
+    expect(renderOne('context-percentage', emptyCtx, { metadata: { label: 'Context ' } })).toBe('Context --%');
+    expect(renderOne('context-percentage-usable', emptyCtx)).toBe('Usable: --%');
+    expect(renderOne('context-percentage-usable', emptyCtx, { metadata: { inverse: 'true' } })).toBe('Usable Left: --%');
+
+    expect(renderOne('context-bar', emptyCtx)).toBe('Context: ░░░░░░░░░░ --%');
+    expect(renderOne('context-bar', emptyCtx, { metadata: { display: 'progress' } })).toBe(`Context: ${'░'.repeat(24)} --%`);
+    expect(renderOne('context-bar', emptyCtx, { metadata: { display: 'slider' } })).toBe(`Context: ${'─'.repeat(10)} --%`);
+    expect(renderOne('context-bar', emptyCtx, { metadata: { display: 'slider-only' } })).toBe(`Context: ${'─'.repeat(10)}`);
+    expect(renderOne('context-bar', emptyCtx, { metadata: { display: 'line' } })).toBe(`Context: ${'─'.repeat(12)} --%`);
+    expect(renderOne('context-bar', emptyCtx, { metadata: { display: 'fine' } })).toBe(`Context: ${'·'.repeat(15)} --%`);
+    expect(renderOne('context-bar', emptyCtx, { rawValue: true })).toBe('░░░░░░░░░░ --%');
+
+    expect(renderOne('context-length', emptyCtx)).toBe('Ctx: --');
+    expect(renderOne('context-window', emptyCtx)).toBe('Window: --');
+    expect(renderOne('context-remaining', emptyCtx)).toBe('Remaining: --');
+    expect(renderOne('tokens-input', emptyCtx)).toBe('In: --');
+    expect(renderOne('tokens-output', emptyCtx)).toBe('Out: --');
+    expect(renderOne('tokens-cached', emptyCtx)).toBe('Cached: --');
+    expect(renderOne('tokens-total', emptyCtx)).toBe('Total: --');
+    expect(renderOne('cache-read', emptyCtx)).toBe('Cache Read: --');
+    expect(renderOne('cache-write', emptyCtx)).toBe('Cache Write: --');
+    expect(renderOne('cache-hit-rate', emptyCtx)).toBe('Cache Hit: --%');
+    expect(renderOne('input-speed', emptyCtx)).toBe('In: -- tok/s');
+    expect(renderOne('output-speed', emptyCtx)).toBe('Out: -- tok/s');
+    expect(renderOne('total-speed', emptyCtx)).toBe('Speed: -- tok/s');
+
+    // Quota, Cost & Clock
+    expect(renderOne('quota', emptyCtx)).toBe('Quota: --');
+    expect(renderOne('quota', emptyCtx, { metadata: { display: 'progress-short' } })).toBe('Quota: ░░░░░░░░ --%');
+    expect(renderOne('quota', emptyCtx, { metadata: { display: 'progress' } })).toBe(`Quota: ${'░'.repeat(16)} --%`);
+    expect(renderOne('gemini-5h-quota', emptyCtx)).toBe('Gemini 5h: --%');
+    expect(renderOne('gemini-weekly-quota', emptyCtx)).toBe('Gemini Weekly: --%');
+    expect(renderOne('other-5h-quota', emptyCtx)).toBe('Other 5h: --%');
+    expect(renderOne('other-weekly-quota', emptyCtx)).toBe('Other Weekly: --%');
+    expect(renderOne('gemini-5h-quota', emptyCtx, { metadata: { inverse: 'true', display: 'progress-short' } })).toBe('Gemini 5h Used: ░░░░░░░░ --%');
+    expect(renderOne('gemini-5h-quota', emptyCtx, { rawValue: true })).toBe('--%');
+
+    expect(renderOne('quota-bar', emptyCtx)).toBe('Quota: ░░░░░░░░ --%');
+    expect(renderOne('quota-bar', emptyCtx, { metadata: { display: 'progress' } })).toBe(`Quota: ${'░'.repeat(16)} --%`);
+    expect(renderOne('quota-bar', emptyCtx, { metadata: { display: 'slider' } })).toBe(`Quota: ${'─'.repeat(10)} --%`);
+    expect(renderOne('quota-bar', emptyCtx, { metadata: { display: 'line' } })).toBe(`Quota: ${'─'.repeat(10)} --%`);
+    expect(renderOne('quota-reset-timer', emptyCtx)).toBe('Reset: --');
+    expect(renderOne('session-cost', emptyCtx)).toBe('Cost: $--');
+    expect(renderOne('subagent-cost', emptyCtx)).toBe('Subagent Cost: $--');
+    expect(renderOne('session-clock', emptyCtx)).toBe('⏱ --');
+    expect(renderOne('session-cost-rate', emptyCtx)).toBe('$--/hr');
+    expect(
+      renderOne('session-cost-rate', {
+        data: { cost: { total_usd: 0.5, total_duration_ms: 10_000 } },
+        sessionDurationMs: 10_000,
+      }),
+    ).toBe('$--/hr');
+
+    // Agent & Workspace numeric widgets
+    expect(renderOne('pending-input', emptyCtx)).toBe('Queued: --');
+    expect(renderOne('task-count', emptyCtx)).toBe('Tasks: --');
+    expect(renderOne('artifacts', emptyCtx)).toBe('Artifacts: --');
+    expect(renderOne('subagents', emptyCtx)).toBe('Subagents: --');
+    expect(renderOne('subagents', emptyCtx, { metadata: { display: 'running-total' } })).toBe('Subagents: --/--');
+    expect(renderOne('terminal-width', emptyCtx)).toBe('Width: --');
+
+    // Git numeric widgets inside git repo with missing counts
+    const gitMissingCountsCtx: RenderContext = { gitData: { isGitRepo: true } };
+    expect(renderOne('git-changes', gitMissingCountsCtx)).toBe('+-- −--');
+    expect(renderOne('git-insertions', gitMissingCountsCtx)).toBe('+--');
+    expect(renderOne('git-deletions', gitMissingCountsCtx)).toBe('−--');
+    expect(renderOne('git-staged-files', gitMissingCountsCtx)).toBe('Staged: --');
+    expect(renderOne('git-unstaged-files', gitMissingCountsCtx)).toBe('Modified: --');
+    expect(renderOne('git-untracked-files', gitMissingCountsCtx)).toBe('Untracked: --');
+    expect(renderOne('git-conflicts', gitMissingCountsCtx)).toBe('Conflicts: --');
+    expect(renderOne('git-ahead-behind', gitMissingCountsCtx)).toBe('--');
+
+    // Outside git repo: default no-git hides, disabling no-git shows placeholder
+    expect(renderOne('git-insertions', emptyCtx)).toBeNull();
+    expect(renderOne('git-insertions', emptyCtx, { metadata: { hide: '' } })).toBe('+--');
+    expect(renderOne('git-ahead-behind', emptyCtx)).toBeNull();
+    expect(renderOne('git-ahead-behind', emptyCtx, { metadata: { hide: '' } })).toBe('--');
+
+    // JJ numeric widgets inside jj repo with missing counts
+    const jjMissingCountsCtx: RenderContext = { jjData: { isJjRepo: true } };
+    expect(renderOne('jj-changes', jjMissingCountsCtx)).toBe('+-- −--');
+    expect(renderOne('jj-insertions', jjMissingCountsCtx)).toBe('+--');
+    expect(renderOne('jj-deletions', jjMissingCountsCtx)).toBe('−--');
+
+    // Concrete 0 values still respect hide: zero
+    const zeroCtx: RenderContext = {
+      data: {
+        cost: { subagent_usd: 0 },
+        pending_input_count: 0,
+        task_count: 0,
+        artifact_count: 0,
+        subagents: [],
+      },
+      gitData: {
+        isGitRepo: true,
+        insertions: 0,
+        deletions: 0,
+        staged: 0,
+        ahead: 0,
+        behind: 0,
+      },
+    };
+    expect(renderOne('subagent-cost', zeroCtx)).toBeNull();
+    expect(renderOne('pending-input', zeroCtx)).toBeNull();
+    expect(renderOne('task-count', zeroCtx)).toBeNull();
+    expect(renderOne('artifacts', zeroCtx)).toBeNull();
+    expect(renderOne('subagents', zeroCtx)).toBeNull();
+    expect(renderOne('git-changes', zeroCtx)).toBeNull();
+    expect(renderOne('git-insertions', zeroCtx)).toBeNull();
+    expect(renderOne('git-staged-files', zeroCtx)).toBeNull();
+    expect(renderOne('git-ahead-behind', zeroCtx)).toBeNull();
+
+    // Non-numeric / metadata / badge widgets remain hidden when absent or false
+    expect(renderOne('model', emptyCtx)).toBeNull();
+    expect(renderOne('agent-state', emptyCtx)).toBeNull();
+    expect(renderOne('exceeds-200k', emptyCtx)).toBeNull();
+    expect(renderOne('tool-confirmation', emptyCtx)).toBeNull();
   });
 });

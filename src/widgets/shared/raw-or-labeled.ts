@@ -1,5 +1,7 @@
 import type { WidgetItem } from '../../types/Widget';
 
+export const PLACEHOLDER_VALUE = '--';
+
 export function formatRawOrLabeledValue(
   item: WidgetItem,
   defaultLabel: string,
