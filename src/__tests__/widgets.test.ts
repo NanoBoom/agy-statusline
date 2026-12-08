@@ -1,0 +1,291 @@
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { DEFAULT_SETTINGS } from '../types/Settings';
+import type { RenderContext } from '../types/RenderContext';
+import { clearCustomCommandCache } from '../utils/custom-command';
+import { clearGitCache, getGitData } from '../utils/git';
+import { parseJjDiffStat } from '../utils/jj';
+import { getWidget, getWidgetCatalog, WIDGET_MANIFEST, LAYOUT_WIDGET_MANIFEST } from '../widgets/registry';
+
+const tempDirs: string[] = [];
+function makeTmpDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-widget-test-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  clearGitCache();
+  clearCustomCommandCache();
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function renderOne(type: string, context: RenderContext, itemOverrides: Record<string, unknown> = {}) {
+  const widget = getWidget(type);
+  expect(widget).toBeTruthy();
+  return widget!.render({ id: 'test', type, ...itemOverrides }, context, DEFAULT_SETTINGS);
+}
+
+describe('Antigravity, Context, Quota, Workspace & Custom Widgets', () => {
+  it('renders agent-state, model, thinking-effort, cycle-mode, sandbox, subagents, tasks, artifacts, pending-input, tool-confirmation', () => {
+    const ctx: RenderContext = {
+      data: {
+        agent_state: 'tool_use',
+        model: { id: 'g4', display_name: 'Gemini 4 Neon', effort: 'high' },
+        cycle_mode: 'plan',
+        agent: { name: 'reviewer' },
+        sandbox: { enabled: true },
+        vim: { mode: 'INSERT' },
+        task_count: 3,
+        artifact_count: 2,
+        pending_input_count: 1,
+        tool_confirmation_pending: true,
+        subagents: [
+          { name: 'a', status: 'running' },
+          { name: 'b', status: 'completed' },
+        ],
+        conversation_id: 'abcdef1234567890',
+        conversation_title: 'Test Title',
+        email: 'dev@example.com',
+        plan_tier: 'Pro',
+        version: '1.5.25',
+        product: 'antigravity',
+      },
+    };
+
+    expect(renderOne('agent-state', ctx, { rawValue: true })).toBe('tool_use');
+    expect(renderOne('agent-state', ctx, { metadata: { style: 'icon', stateColors: 'false' } })).toBe('🔧 TOOL');
+    expect(renderOne('model', ctx)).toBe('Gemini 4 Neon');
+    expect(renderOne('model', ctx, { metadata: { useId: 'true' } })).toBe('g4');
+    expect(renderOne('thinking-effort', ctx, { metadata: { effortColors: 'false' } })).toBe('Effort: high');
+    expect(renderOne('cycle-mode', ctx)).toBe('Mode: plan');
+    expect(renderOne('agent', ctx)).toBe('Agent: reviewer');
+    expect(renderOne('sandbox-status', ctx)).toBe('Sandbox: ON');
+    expect(renderOne('vim-mode', ctx)).toBe('Vim: INSERT');
+    expect(renderOne('task-count', ctx)).toBe('Tasks: 3');
+    expect(renderOne('artifacts', ctx)).toBe('Artifacts: 2');
+    expect(renderOne('pending-input', ctx)).toBe('Queued: 1');
+    expect(renderOne('tool-confirmation', ctx)).toBe('⚠ Confirm');
+    expect(renderOne('subagents', ctx)).toBe('Subagents: 1');
+    expect(renderOne('subagents', ctx, { metadata: { display: 'running-total' } })).toBe('Subagents: 1/2');
+    expect(renderOne('subagents', ctx, { metadata: { display: 'names' } })).toBe('Subagents: a');
+    expect(renderOne('session-id', ctx)).toBe('ID: abcdef12');
+    expect(renderOne('session-name', ctx)).toBe('Test Title');
+    expect(renderOne('account-email', ctx)).toBe('dev@example.com');
+    expect(renderOne('plan-tier', ctx)).toBe('Plan: Pro');
+    expect(renderOne('version', ctx)).toBe('v1.5.25');
+    expect(renderOne('product', ctx)).toBe('antigravity');
+  });
+
+  it('renders context, token, cache, quota, cost, and session clock widgets', () => {
+    const dir = makeTmpDir();
+    const transcript = path.join(dir, 'transcript.jsonl');
+    const startedAt = new Date(Date.now() - 125_000).toISOString();
+    fs.writeFileSync(transcript, `${JSON.stringify({ timestamp: startedAt })}\n`);
+
+    const ctx: RenderContext = {
+      data: {
+        transcript_path: transcript,
+        exceeds_200k_tokens: true,
+        context_window: {
+          used_percentage: 40,
+          remaining_percentage: 60,
+          context_window_size: 1000000,
+          total_input_tokens: 120000,
+          total_output_tokens: 5000,
+          current_usage: {
+            input_tokens: 60000,
+            cache_creation_input_tokens: 10000,
+            cache_read_input_tokens: 30000,
+          },
+        },
+        quota: {
+          weekly: { remaining_fraction: 0.75, reset_in_seconds: 9000 },
+          credits: { remaining_amount: 12 },
+          old: { disabled: true },
+        },
+        cost: {
+          total_usd: 1.25,
+          subagent_usd: 0.25,
+          estimated: true,
+          total_duration_ms: 3_600_000,
+        },
+      },
+    };
+
+    expect(renderOne('context-percentage', ctx)).toBe('Ctx: 40%');
+    expect(renderOne('context-percentage', ctx, { metadata: { inverse: 'true' } })).toBe('Ctx Left: 60%');
+    expect(renderOne('context-percentage-usable', ctx)).toBe('Usable: 50%');
+    expect(renderOne('context-bar', ctx, { metadata: { display: 'progress-short' } })).toContain('████░░░░░░ 40%');
+    expect(renderOne('context-bar', ctx, { metadata: { display: 'slider-only' } })).toMatch(/[━●─]+/);
+    expect(renderOne('context-length', ctx)).toBe('Ctx: 100k');
+    expect(renderOne('context-window', ctx)).toBe('Window: 1M');
+    expect(renderOne('exceeds-200k', ctx)).toBe('>200k');
+    expect(renderOne('tokens-input', ctx)).toBe('In: 120k');
+    expect(renderOne('tokens-output', ctx)).toBe('Out: 5k');
+    expect(renderOne('tokens-cached', ctx)).toBe('Cached: 40k');
+    expect(renderOne('tokens-total', ctx)).toBe('Total: 125k');
+    expect(renderOne('cache-read', ctx)).toBe('Cache Read: 30k');
+    expect(renderOne('cache-write', ctx)).toBe('Cache Write: 10k');
+    expect(renderOne('cache-hit-rate', ctx)).toBe('Cache Hit: 30%');
+    expect(renderOne('quota', ctx)).toBe('Quota: weekly 75% / credits 12 / old disabled');
+    expect(renderOne('quota-reset-timer', ctx)).toBe('Reset: 2h 30m');
+    expect(renderOne('session-cost', ctx)).toBe('Cost: ~$1.2500');
+    expect(renderOne('subagent-cost', ctx)).toBe('Subagent Cost: $0.2500');
+    expect(renderOne('session-clock', ctx)).toBe('⏱ 1h 0m');
+    expect(renderOne('session-cost-rate', ctx)).toBe('$1.25/hr');
+  });
+
+  it('renders workspace, custom-text, custom-symbol, link, and custom-command widgets', () => {
+    const ctx: RenderContext = {
+      data: {
+        workspace: {
+          current_dir: '/Users/dev/projects/my-app',
+          project_dir: '/Users/dev/projects/my-app',
+        },
+        terminal_width: 96,
+      },
+      rawData: { hello: 'world' },
+    };
+
+    expect(renderOne('current-working-dir', ctx, { metadata: { fishStyle: 'true' } })).toBe('/U/d/p/my-app');
+    expect(renderOne('current-working-dir', ctx, { metadata: { segments: '2' } })).toBe('…/projects/my-app');
+    expect(renderOne('project-dir', ctx)).toBe('my-app');
+    expect(renderOne('terminal-width', ctx)).toBe('Width: 96');
+    expect(renderOne('custom-text', ctx, { customText: 'AGY' })).toBe('AGY');
+    expect(renderOne('custom-symbol', ctx, { customSymbol: '★' })).toBe('★');
+    expect(renderOne('link', ctx, { metadata: { url: 'https://antigravity.google', text: 'Docs' } })).toBe(
+      '\x1b]8;;https://antigravity.google\x07Docs\x1b]8;;\x07',
+    );
+    expect(
+      renderOne('custom-command', ctx, {
+        commandPath: `${process.execPath} -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));process.stdout.write(d.hello)"`,
+      }),
+    ).toBe('world');
+    expect(
+      renderOne('custom-command', ctx, {
+        commandPath: `${process.execPath} -e "process.exit(2)"`,
+      }),
+    ).toBe('[Exit: 2]');
+  });
+
+  it('inspects real git repositories (unborn, staged, unstaged, untracked, rename, detached HEAD, non-git vcs)', () => {
+    const dir = makeTmpDir();
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+    git('init', '-b', 'feat-ui');
+
+    const ctx: RenderContext = { data: { workspace: { current_dir: dir } }, gitCacheTtlSeconds: 5 };
+    expect(renderOne('git-branch', ctx)).toBe('feat-ui');
+
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'line1\n');
+    git('add', 'a.txt');
+    clearGitCache();
+    expect(renderOne('git-changes', ctx)).toBe('+1 −0');
+
+    git('-c', 'user.name=t', '-c', 'user.email=t@e.invalid', 'commit', '-m', 'init');
+    git('mv', 'a.txt', 'b.txt');
+    fs.appendFileSync(path.join(dir, 'b.txt'), 'line2\n');
+    fs.writeFileSync(path.join(dir, 'c.txt'), 'new\n');
+    clearGitCache();
+
+    const g = getGitData(ctx);
+    expect([g.staged, g.unstaged, g.untracked]).toEqual([1, 1, 1]);
+    expect(renderOne('git-status', ctx)).toBe('+1 ~1 ?1');
+    expect(renderOne('git-clean-status', ctx)).toBe('Dirty');
+
+    git('checkout', '--detach');
+    clearGitCache();
+    expect(renderOne('git-branch', ctx)).toMatch(/^[0-9a-f]+$/);
+
+    expect(
+      renderOne('git-branch', {
+        data: { vcs: { type: 'hg' }, workspace: { current_dir: dir } },
+      }),
+    ).toBeNull();
+  });
+
+  it('parses jj diff stat and renders jj widgets', () => {
+    expect(parseJjDiffStat('file.ts | 3 ++-\n1 file changed, 2 insertions(+), 1 deletion(-)\n')).toEqual({
+      insertions: 2,
+      deletions: 1,
+    });
+    const ctx: RenderContext = {
+      jjData: {
+        isJjRepo: true,
+        bookmarks: 'main*',
+        workspace: 'default',
+        rootDir: 'repo',
+        insertions: 7,
+        deletions: 2,
+        description: 'wip',
+        revision: 'kpvq',
+      },
+    };
+    expect(renderOne('jj-bookmarks', ctx)).toBe('main*');
+    expect(renderOne('jj-changes', ctx)).toBe('+7 −2');
+    expect(renderOne('jj-revision', ctx)).toBe('kpvq');
+  });
+
+  it('exposes every registered widget plus separator and flex-separator in catalog regardless of settings, and renders all 13 new widgets', () => {
+    const powerlineWithDefaultSep = {
+      ...DEFAULT_SETTINGS,
+      defaultSeparator: '|',
+      powerline: { ...DEFAULT_SETTINGS.powerline, enabled: true },
+    };
+    const catalog = getWidgetCatalog(powerlineWithDefaultSep);
+    const catalogTypes = new Set(catalog.map((c) => c.type));
+    expect(catalogTypes.has('separator')).toBe(true);
+    expect(catalogTypes.has('flex-separator')).toBe(true);
+    for (const entry of [...LAYOUT_WIDGET_MANIFEST, ...WIDGET_MANIFEST]) {
+      expect(catalogTypes.has(entry.type)).toBe(true);
+    }
+
+    const ctx: RenderContext = {
+      data: {
+        transcript_path: '/tmp/sessions/transcript.jsonl',
+        vcs: { type: 'git' },
+        subagents: [{ name: 'research', role: 'Explorer', status: 'running' }],
+        context_window: {
+          context_window_size: 100000,
+          total_input_tokens: 1000,
+          total_output_tokens: 500,
+          current_usage: { input_tokens: 20000, cache_read_input_tokens: 5000 },
+        },
+        quota: { weekly: { remaining_fraction: 0.5 } },
+      },
+      sessionDurationMs: 100_000,
+      gitData: {
+        isGitRepo: true,
+        worktreeMode: 'linked',
+        worktreeOriginalBranch: 'main',
+        prNumber: 42,
+        prState: 'OPEN',
+        ciStatus: 'pass',
+      },
+    };
+
+    expect(renderOne('subagent-list', ctx)).toBe('Active: research (Explorer)');
+    expect(renderOne('vcs-type', ctx)).toBe('VCS: git');
+    expect(renderOne('transcript-path', ctx)).toBe('transcript.jsonl');
+    expect(renderOne('context-remaining', ctx)).toBe('Remaining: 75k');
+    expect(renderOne('input-speed', ctx)).toBe('In: 10 tok/s');
+    expect(renderOne('output-speed', ctx)).toBe('Out: 5 tok/s');
+    expect(renderOne('total-speed', ctx)).toBe('Speed: 15 tok/s');
+    expect(renderOne('quota-bar', ctx)).toContain('Quota: weekly');
+    expect(renderOne('current-time', { isPreview: true })).toBe('14:30');
+    expect(renderOne('git-worktree-mode', ctx)).toBe('linked');
+    expect(renderOne('git-worktree-original-branch', ctx)).toBe('base:main');
+    expect(renderOne('git-review', ctx)).toBe('PR #42');
+    expect(renderOne('git-ci-status', ctx)).toBe('CI ✓');
+
+    // Aliases
+    expect(getWidget('git-pr')).toBe(getWidget('git-review'));
+    expect(getWidget('worktree-mode')).toBe(getWidget('git-worktree-mode'));
+    expect(getWidget('worktree-original-branch')).toBe(getWidget('git-worktree-original-branch'));
+  });
+});

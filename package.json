@@ -1,0 +1,42 @@
+{
+  "name": "agy-statusline",
+  "version": "1.0.0",
+  "description": "A highly customizable status line formatter and interactive TUI editor for Antigravity CLI",
+  "type": "module",
+  "main": "./dist/agy-statusline.js",
+  "bin": {
+    "agy-statusline": "bin/agy-statusline.js"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "README.md",
+    "THIRD-PARTY-NOTICES"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs && node bin/agy-statusline.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "dependencies": {
+    "chalk": "^5.4.1",
+    "ink": "^6.2.0",
+    "ink-select-input": "^6.2.0",
+    "react": "^19.1.0",
+    "string-width": "^7.2.0",
+    "zod": "^4.0.17"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.10",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.0"
+  }
+}
