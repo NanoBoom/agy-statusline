@@ -164,6 +164,10 @@ describe('Antigravity, Context, Quota, Workspace & Custom Widgets', () => {
     expect(renderOne('current-working-dir', ctx, { metadata: { segments: '2' } })).toBe('…/projects/my-app');
     expect(renderOne('project-dir', ctx)).toBe('my-app');
     expect(renderOne('terminal-width', ctx)).toBe('Width: 96');
+    expect(renderOne('free-memory', ctx)).toMatch(/^Mem: \d+\.\dGB$/);
+    expect(renderOne('free-memory', ctx, { metadata: { unit: 'percent' } })).toMatch(/^Mem: \d+%$/);
+    expect(renderOne('free-memory', ctx, { rawValue: true })).toMatch(/^\d+\.\dGB$/);
+    expect(renderOne('free-memory', ctx, { metadata: { label: 'RAM ' } })).toMatch(/^RAM \d+\.\dGB$/);
     expect(renderOne('custom-text', ctx, { customText: 'AGY' })).toBe('AGY');
     expect(renderOne('custom-symbol', ctx, { customSymbol: '★' })).toBe('★');
     expect(renderOne('link', ctx, { metadata: { url: 'https://antigravity.google', text: 'Docs' } })).toBe(

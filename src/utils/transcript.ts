@@ -1,4 +1,7 @@
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import type { StatusJSON } from '../types/StatusJSON';
 
 export interface TranscriptTokenSpeeds {
@@ -164,53 +167,288 @@ export function getLatestPlannerStartMs(transcriptPath: string | null | undefine
   return null;
 }
 
+export interface GetSessionDurationOptions {
+  now?: number;
+  cacheDir?: string;
+  skipDiskCache?: boolean;
+  baseDirs?: string[];
+}
+
+const SESSION_CLOCK_CACHE_VERSION = 1;
+const SESSION_CLOCK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface SessionClockState {
+  version: typeof SESSION_CLOCK_CACHE_VERSION;
+  startedAt: number;
+}
+
+const memorySessionClockCache = new Map<string, SessionClockState>();
+
+export function clearSessionClockCache(): void {
+  memorySessionClockCache.clear();
+}
+
+function expandHomeDir(inputPath: string): string {
+  if (inputPath === '~') return os.homedir();
+  if (inputPath.startsWith('~/') || inputPath.startsWith('~\\')) {
+    return path.join(os.homedir(), inputPath.slice(2));
+  }
+  return inputPath;
+}
+
+function isSafeSessionId(id: string): boolean {
+  return (
+    id.length > 0 &&
+    id !== '.' &&
+    id !== '..' &&
+    !id.includes('/') &&
+    !id.includes('\\') &&
+    !id.includes('\0')
+  );
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Estimates elapsed session duration in milliseconds.
- * Uses `data.cost.total_duration_ms` when present, otherwise reads the first timestamp
- * (`created_at` or `timestamp`) from `data.transcript_path` or falls back to file creation time.
+ * Resolves the actual transcript JSONL file path for an Antigravity CLI session.
+ * Handles omitted `transcript_path`, legacy/non-`.system_generated/logs/` paths,
+ * `.gemini/antigravity` vs `.gemini/antigravity-cli` mismatches, and lookup by `conversation_id`/`session_id`.
  */
-export function getSessionDurationMs(data: StatusJSON | undefined): number | null {
+export function resolveTranscriptPath(
+  data: StatusJSON | undefined,
+  baseDirsOverride?: string[],
+): string | null {
   if (!data) return null;
 
-  const reported = data.cost?.total_duration_ms;
-  if (typeof reported === 'number' && Number.isFinite(reported) && reported >= 0) {
-    return reported;
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (p: string): void => {
+    const trimmed = p.trim();
+    if (!trimmed) return;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      candidates.push(trimmed);
+    }
+  };
+
+  const addPathVariants = (rawPath: string): void => {
+    addCandidate(rawPath);
+    const base = path.basename(rawPath);
+    const dir = path.dirname(rawPath);
+    if (base === 'transcript.jsonl' || base === 'transcript_full.jsonl') {
+      addCandidate(path.join(dir, '.system_generated', 'logs', base));
+      addCandidate(path.join(dir, '.system_generated', 'logs', 'transcript.jsonl'));
+      addCandidate(path.join(dir, 'transcript_full.jsonl'));
+      addCandidate(path.join(dir, '.system_generated', 'logs', 'transcript_full.jsonl'));
+    } else if (!rawPath.endsWith('.jsonl')) {
+      addCandidate(path.join(rawPath, '.system_generated', 'logs', 'transcript.jsonl'));
+      addCandidate(path.join(rawPath, 'transcript.jsonl'));
+    }
+  };
+
+  const rawTranscriptPath = typeof data.transcript_path === 'string' ? data.transcript_path.trim() : '';
+  if (rawTranscriptPath) {
+    const expanded = expandHomeDir(rawTranscriptPath);
+    addPathVariants(expanded);
+
+    if (/([/\\]\.gemini[/\\])antigravity([/\\])/.test(expanded)) {
+      addPathVariants(expanded.replace(/([/\\]\.gemini[/\\])antigravity([/\\])/, '$1antigravity-cli$2'));
+    } else if (/([/\\]\.gemini[/\\])antigravity-cli([/\\])/.test(expanded)) {
+      addPathVariants(expanded.replace(/([/\\]\.gemini[/\\])antigravity-cli([/\\])/, '$1antigravity$2'));
+    }
   }
 
-  const transcriptPath = data.transcript_path;
-  if (!transcriptPath) return null;
+  const ids: string[] = [];
+  for (const rawId of [data.conversation_id, data.session_id]) {
+    if (typeof rawId !== 'string') continue;
+    const trimmed = rawId.trim();
+    if (isSafeSessionId(trimmed) && !ids.includes(trimmed)) {
+      ids.push(trimmed);
+    }
+  }
 
-  let stat: fs.Stats;
+  if (ids.length > 0) {
+    const rawBaseDirs = baseDirsOverride ?? [
+      ...(process.env.AGY_STATUSLINE_SETTINGS
+        ? [path.dirname(path.resolve(process.env.AGY_STATUSLINE_SETTINGS))]
+        : []),
+      path.join(os.homedir(), '.gemini', 'antigravity-cli'),
+      path.join(os.homedir(), '.gemini', 'antigravity'),
+    ];
+    const baseDirs: string[] = [];
+    for (const d of rawBaseDirs) {
+      const resolved = expandHomeDir(d.trim());
+      if (resolved && !baseDirs.includes(resolved)) {
+        baseDirs.push(resolved);
+      }
+    }
+
+    for (const id of ids) {
+      for (const baseDir of baseDirs) {
+        addCandidate(path.join(baseDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'));
+        addCandidate(path.join(baseDir, 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl'));
+        addCandidate(path.join(baseDir, 'brain', id, 'transcript.jsonl'));
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (isExistingFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function resolveSessionClockCacheDir(overrideDir?: string): string {
+  if (overrideDir) return overrideDir;
+  if (process.env.AGY_STATUSLINE_CACHE_DIR) {
+    return path.join(process.env.AGY_STATUSLINE_CACHE_DIR, 'session-clock');
+  }
+  return path.join(os.homedir(), '.cache', 'agy-statusline', 'session-clock');
+}
+
+function getSessionClockCacheFile(sessionKey: string, cacheDir: string): string {
+  const hash = createHash('sha256').update(sessionKey).digest('hex').slice(0, 16);
+  return path.join(cacheDir, `session-${hash}.json`);
+}
+
+function isValidSessionClockState(raw: unknown, now: number): raw is SessionClockState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const s = raw as Partial<SessionClockState>;
+  if (s.version !== SESSION_CLOCK_CACHE_VERSION) return false;
+  if (typeof s.startedAt !== 'number' || !Number.isFinite(s.startedAt)) return false;
+  if (now - s.startedAt > SESSION_CLOCK_TTL_MS || s.startedAt > now + 5000) return false;
+  return true;
+}
+
+function readDiskSessionClock(cacheFile: string, now: number): SessionClockState | null {
   try {
-    stat = fs.statSync(transcriptPath);
+    if (!fs.existsSync(cacheFile)) return null;
+    const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as unknown;
+    return isValidSessionClockState(raw, now) ? raw : null;
   } catch {
     return null;
   }
+}
 
+function writeDiskSessionClock(cacheFile: string, state: SessionClockState): void {
+  const tmp = `${cacheFile}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    const fd = fs.openSync(transcriptPath, 'r');
-    try {
-      const buf = Buffer.alloc(8192);
-      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-      if (bytesRead > 0) {
-        const firstLine = buf.toString('utf8', 0, bytesRead).split('\n')[0]?.trim();
-        if (firstLine) {
-          const startMs = extractTimestampFromRawLine(firstLine);
-          if (startMs !== null) {
-            return Math.max(0, Date.now() - startMs);
-          }
-        }
-      }
-    } finally {
-      fs.closeSync(fd);
-    }
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(state), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, cacheFile);
   } catch {
-    // Fall through to file birthtime/ctime fallback if reading/parsing fails.
+    // Never fail statusline rendering due to cache write issues.
+  } finally {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+function resolveCachedSessionStartMs(
+  sessionKey: string,
+  now: number,
+  options?: GetSessionDurationOptions,
+): number {
+  const cacheDir = resolveSessionClockCacheDir(options?.cacheDir);
+  const memKey = `${cacheDir}\0${sessionKey}`;
+  const mem = memorySessionClockCache.get(memKey);
+  if (mem && isValidSessionClockState(mem, now)) {
+    return mem.startedAt;
   }
 
-  const birth = stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.ctimeMs;
-  if (Number.isFinite(birth) && birth > 0) {
-    return Math.max(0, Date.now() - birth);
+  const cacheFile = options?.skipDiskCache ? null : getSessionClockCacheFile(sessionKey, cacheDir);
+  if (cacheFile) {
+    const disk = readDiskSessionClock(cacheFile, now);
+    if (disk) {
+      memorySessionClockCache.set(memKey, disk);
+      return disk.startedAt;
+    }
+  }
+
+  const fresh: SessionClockState = {
+    version: SESSION_CLOCK_CACHE_VERSION,
+    startedAt: now,
+  };
+  memorySessionClockCache.set(memKey, fresh);
+  if (cacheFile) {
+    writeDiskSessionClock(cacheFile, fresh);
+  }
+  return fresh.startedAt;
+}
+
+/**
+ * Estimates elapsed session duration in milliseconds.
+ * Uses `data.cost.total_duration_ms` (> 0) when present, otherwise resolves `transcript.jsonl`
+ * (from `data.transcript_path` or `conversation_id`/`session_id`) to read its first timestamp
+ * or file creation time, and finally falls back to a stateful per-session start-time cache.
+ */
+export function getSessionDurationMs(
+  data: StatusJSON | undefined,
+  options?: GetSessionDurationOptions,
+): number | null {
+  if (!data) return null;
+
+  const now = options?.now ?? Date.now();
+  const reported = data.cost?.total_duration_ms;
+  if (typeof reported === 'number' && Number.isFinite(reported) && reported > 0) {
+    return reported;
+  }
+
+  const transcriptPath = resolveTranscriptPath(data, options?.baseDirs);
+  if (transcriptPath) {
+    try {
+      const stat = fs.statSync(transcriptPath);
+      try {
+        const fd = fs.openSync(transcriptPath, 'r');
+        try {
+          const buf = Buffer.alloc(8192);
+          const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+          if (bytesRead > 0) {
+            const firstLine = buf.toString('utf8', 0, bytesRead).split('\n')[0]?.trim();
+            if (firstLine) {
+              const startMs = extractTimestampFromRawLine(firstLine);
+              if (startMs !== null) {
+                return Math.max(0, now - startMs);
+              }
+            }
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        // Fall through to file birthtime/ctime fallback if reading/parsing fails.
+      }
+
+      const birth = stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.ctimeMs;
+      if (Number.isFinite(birth) && birth > 0) {
+        return Math.max(0, now - birth);
+      }
+    } catch {
+      // Fall through to reported === 0 / stateful cache fallback.
+    }
+  }
+
+  if (typeof reported === 'number' && Number.isFinite(reported) && reported === 0) {
+    return 0;
+  }
+
+  const convId = typeof data.conversation_id === 'string' ? data.conversation_id.trim() : '';
+  const sessId = typeof data.session_id === 'string' ? data.session_id.trim() : '';
+  const sessionKey = convId || sessId || null;
+  if (sessionKey) {
+    const startedAt = resolveCachedSessionStartMs(sessionKey, now, options);
+    return Math.max(0, now - startedAt);
   }
 
   return null;

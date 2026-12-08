@@ -7,9 +7,11 @@ import { DEFAULT_SETTINGS } from '../types/Settings';
 import type { StatusJSON } from '../types/StatusJSON';
 import { clearTokenSpeedCache, resolveTokenSpeed } from '../utils/token-speed';
 import {
+  clearSessionClockCache,
   getLatestPlannerStartMs,
   getSessionDurationMs,
   getTranscriptTokenSpeeds,
+  resolveTranscriptPath,
 } from '../utils/transcript';
 import { getWidget } from '../widgets/registry';
 
@@ -22,6 +24,7 @@ function makeTmpDir(): string {
 
 afterEach(() => {
   clearTokenSpeedCache();
+  clearSessionClockCache();
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -652,5 +655,342 @@ describe('transcript & widget fallback regressions', () => {
         DEFAULT_SETTINGS,
       ),
     ).toBe('Out: 100 tok/s');
+  });
+
+  it('resolves Antigravity CLI transcript paths from conversation_id and legacy/mismatched transcript_path', () => {
+    const dir = makeTmpDir();
+    const convId = 'conv-resolve-1';
+    const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const realTranscript = path.join(logsDir, 'transcript.jsonl');
+    const now = Date.now();
+    const startedAt = new Date(now - 125_000).toISOString();
+    fs.writeFileSync(realTranscript, `${JSON.stringify({ step_index: 0, created_at: startedAt })}\n`);
+
+    // 1. Omitted transcript_path: resolves via conversation_id + baseDirs
+    expect(resolveTranscriptPath({ conversation_id: convId }, [dir])).toBe(realTranscript);
+    const durFromConv = getSessionDurationMs({ conversation_id: convId }, { now, baseDirs: [dir] });
+    expect(durFromConv).toBe(125_000);
+
+    // 2. transcript_path missing .system_generated/logs/ segment
+    const shortPath = path.join(dir, 'brain', convId, 'transcript.jsonl');
+    expect(resolveTranscriptPath({ transcript_path: shortPath }, [dir])).toBe(realTranscript);
+
+    // 3. Mismatched .gemini/antigravity/ -> .gemini/antigravity-cli/ directory
+    const geminiRoot = path.join(dir, '.gemini');
+    const cliLogsDir = path.join(geminiRoot, 'antigravity-cli', 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(cliLogsDir, { recursive: true });
+    const cliTranscript = path.join(cliLogsDir, 'transcript.jsonl');
+    fs.writeFileSync(cliTranscript, `${JSON.stringify({ step_index: 0, created_at: startedAt })}\n`);
+    const legacyTranscriptPath = path.join(geminiRoot, 'antigravity', 'brain', convId, 'transcript.jsonl');
+    expect(resolveTranscriptPath({ transcript_path: legacyTranscriptPath }, [])).toBe(cliTranscript);
+
+    // 4. Prefers resolved transcript duration over cost.total_duration_ms: 0,
+    //    and returns 0 when cost.total_duration_ms: 0 has no transcript
+    expect(
+      getSessionDurationMs(
+        { conversation_id: convId, cost: { total_duration_ms: 0 } },
+        { now, baseDirs: [dir] },
+      ),
+    ).toBe(125_000);
+    expect(
+      getSessionDurationMs(
+        { conversation_id: 'missing-conv', cost: { total_duration_ms: 0 } },
+        { now, baseDirs: [dir], cacheDir: path.join(dir, 'clock-cache') },
+      ),
+    ).toBe(0);
+  });
+
+  it('uses stateful session-clock cache fallback for conversation_id without transcript and returns null for empty payloads', () => {
+    const dir = makeTmpDir();
+    const cacheDir = path.join(dir, 'clock-cache');
+    const t0 = 1_700_000_000_000;
+
+    // Empty payload or non-existent transcript_path without session id stays null
+    expect(getSessionDurationMs({}, { now: t0, cacheDir, baseDirs: [dir] })).toBeNull();
+    expect(
+      getSessionDurationMs(
+        { transcript_path: path.join(dir, 'does-not-exist.jsonl') },
+        { now: t0, cacheDir, baseDirs: [dir] },
+      ),
+    ).toBeNull();
+
+    // First tick for a new conversation_id seeds cache and returns 0
+    expect(
+      getSessionDurationMs({ conversation_id: 'new-session-1' }, { now: t0, cacheDir, baseDirs: [dir] }),
+    ).toBe(0);
+
+    // Subsequent tick advances elapsed time (even after clearing in-memory cache via disk persistence)
+    clearSessionClockCache();
+    expect(
+      getSessionDurationMs(
+        { conversation_id: 'new-session-1' },
+        { now: t0 + 42_000, cacheDir, baseDirs: [dir] },
+      ),
+    ).toBe(42_000);
+  });
+
+  it('covers resolveTranscriptPath edge cases (session_id, transcript_full.jsonl, directory path, path traversal, antigravity swap)', () => {
+    const dir = makeTmpDir();
+
+    // 1. Resolves via session_id when conversation_id is omitted, falling back to transcript_full.jsonl
+    const sessId = 'sess-only-1';
+    const sessLogsDir = path.join(dir, 'brain', sessId, '.system_generated', 'logs');
+    fs.mkdirSync(sessLogsDir, { recursive: true });
+    const fullTranscript = path.join(sessLogsDir, 'transcript_full.jsonl');
+    fs.writeFileSync(fullTranscript, `${JSON.stringify({ step_index: 0, created_at: '2026-12-08T05:00:00Z' })}\n`);
+    expect(resolveTranscriptPath({ session_id: sessId }, [dir])).toBe(fullTranscript);
+
+    // 2. Resolves when transcript_path is a directory path (no .jsonl suffix)
+    const dirConv = 'dir-path-conv';
+    const dirLogs = path.join(dir, 'brain', dirConv, '.system_generated', 'logs');
+    fs.mkdirSync(dirLogs, { recursive: true });
+    const dirTranscript = path.join(dirLogs, 'transcript.jsonl');
+    fs.writeFileSync(dirTranscript, `${JSON.stringify({ step_index: 0, created_at: '2026-12-08T05:00:00Z' })}\n`);
+    expect(resolveTranscriptPath({ transcript_path: path.join(dir, 'brain', dirConv) }, [dir])).toBe(dirTranscript);
+
+    // 3. Rejects path-traversal conversation_id values without escaping brain/
+    fs.writeFileSync(path.join(dir, 'escape.jsonl'), '{"step_index":0}\n');
+    expect(resolveTranscriptPath({ conversation_id: '../escape' }, [dir])).toBeNull();
+    expect(resolveTranscriptPath({ conversation_id: 'foo/bar' }, [dir])).toBeNull();
+    expect(resolveTranscriptPath({ conversation_id: '..' }, [dir])).toBeNull();
+
+    // 4. Swaps .gemini/antigravity-cli/ -> .gemini/antigravity/ when transcript only exists there
+    const geminiRoot = path.join(dir, '.gemini');
+    const agyConv = 'agy-swap-conv';
+    const agyLogs = path.join(geminiRoot, 'antigravity', 'brain', agyConv, '.system_generated', 'logs');
+    fs.mkdirSync(agyLogs, { recursive: true });
+    const agyTranscript = path.join(agyLogs, 'transcript.jsonl');
+    fs.writeFileSync(agyTranscript, `${JSON.stringify({ step_index: 0, created_at: '2026-12-08T05:00:00Z' })}\n`);
+    const cliPath = path.join(geminiRoot, 'antigravity-cli', 'brain', agyConv, 'transcript.jsonl');
+    expect(resolveTranscriptPath({ transcript_path: cliPath }, [])).toBe(agyTranscript);
+  });
+
+  it('renders session-clock and session-cost-rate across resolved transcript, zero-reported duration, and cache fallback', () => {
+    const dir = makeTmpDir();
+    const cacheDir = path.join(dir, 'clock-cache');
+    const convId = 'conv-clock-widgets';
+    const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const t0 = 1_700_000_000_000;
+    const thirtyMinAgo = new Date(t0 - 1_800_000).toISOString();
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 0, created_at: thirtyMinAgo })}\n`,
+    );
+
+    const clockWidget = getWidget('session-clock')!;
+    const rateWidget = getWidget('session-cost-rate')!;
+
+    // Direct widget -> getSessionDurationMs(context.data) via AGY_STATUSLINE_SETTINGS
+    const prevSettingsEnv = process.env.AGY_STATUSLINE_SETTINGS;
+    process.env.AGY_STATUSLINE_SETTINGS = path.join(dir, 'settings.json');
+    try {
+      const dataConv: StatusJSON = { conversation_id: convId, cost: { total_usd: 1 } };
+      const renderedClock = clockWidget.render({ id: 'c1', type: 'session-clock' }, { data: dataConv }, DEFAULT_SETTINGS);
+      expect(renderedClock).toMatch(/^⏱ \d+h \d+m$|^⏱ \d+m \d+s$/);
+      expect(renderedClock).not.toBe('⏱ --');
+      expect(
+        rateWidget.render({ id: 'r1', type: 'session-cost-rate' }, { data: dataConv }, DEFAULT_SETTINGS),
+      ).not.toBe('$--/hr');
+    } finally {
+      if (prevSettingsEnv === undefined) delete process.env.AGY_STATUSLINE_SETTINGS;
+      else process.env.AGY_STATUSLINE_SETTINGS = prevSettingsEnv;
+    }
+
+    // Deterministic checks with injected `now` for conversation_id, session_id, rawValue, custom label, and cost.total_duration_ms: 0
+    const durConv = getSessionDurationMs(
+      { conversation_id: convId, cost: { total_duration_ms: 0 } },
+      { now: t0, baseDirs: [dir], cacheDir },
+    );
+    expect(durConv).toBe(1_800_000);
+    expect(
+      clockWidget.render(
+        { id: 'c2', type: 'session-clock' },
+        { data: { conversation_id: convId }, sessionDurationMs: durConv },
+        DEFAULT_SETTINGS,
+      ),
+    ).toBe('⏱ 30m 0s');
+    expect(
+      clockWidget.render(
+        { id: 'c3', type: 'session-clock', rawValue: true },
+        { data: { conversation_id: convId }, sessionDurationMs: durConv },
+        DEFAULT_SETTINGS,
+      ),
+    ).toBe('30m 0s');
+    expect(
+      clockWidget.render(
+        { id: 'c4', type: 'session-clock', metadata: { label: 'Time: ' } },
+        { data: { conversation_id: convId }, sessionDurationMs: durConv },
+        DEFAULT_SETTINGS,
+      ),
+    ).toBe('Time: 30m 0s');
+    expect(
+      rateWidget.render(
+        { id: 'r2', type: 'session-cost-rate' },
+        { data: { conversation_id: convId, cost: { total_usd: 1, total_duration_ms: 0 } }, sessionDurationMs: durConv },
+        DEFAULT_SETTINGS,
+      ),
+    ).toBe('$2.00/hr');
+
+    // session_id only
+    const durSess = getSessionDurationMs({ session_id: convId }, { now: t0, baseDirs: [dir], cacheDir });
+    expect(durSess).toBe(1_800_000);
+
+    // cost.total_duration_ms: 0 with no transcript renders ⏱ 0s and $--/hr (< 60s)
+    const durZero = getSessionDurationMs(
+      { conversation_id: 'no-transcript-conv', cost: { total_duration_ms: 0 } },
+      { now: t0, baseDirs: [dir], cacheDir },
+    );
+    expect(durZero).toBe(0);
+    expect(
+      clockWidget.render(
+        { id: 'c5', type: 'session-clock' },
+        { sessionDurationMs: durZero },
+        DEFAULT_SETTINGS,
+      ),
+    ).toBe('⏱ 0s');
+    expect(
+      rateWidget.render(
+        { id: 'r3', type: 'session-cost-rate' },
+        { data: { cost: { total_usd: 1 } }, sessionDurationMs: durZero },
+        DEFAULT_SETTINGS,
+      ),
+    ).toBe('$--/hr');
+
+    // Fresh conversation_id cache fallback: 0s -> 15s (session-cost-rate still $--/hr under 60s)
+    const dFresh1 = getSessionDurationMs({ conversation_id: 'fresh-widget-conv' }, { now: t0, baseDirs: [dir], cacheDir });
+    const dFresh2 = getSessionDurationMs(
+      { conversation_id: 'fresh-widget-conv' },
+      { now: t0 + 15_000, baseDirs: [dir], cacheDir },
+    );
+    expect(
+      clockWidget.render({ id: 'c6', type: 'session-clock' }, { sessionDurationMs: dFresh1 }, DEFAULT_SETTINGS),
+    ).toBe('⏱ 0s');
+    expect(
+      clockWidget.render({ id: 'c7', type: 'session-clock' }, { sessionDurationMs: dFresh2 }, DEFAULT_SETTINGS),
+    ).toBe('⏱ 15s');
+    expect(
+      rateWidget.render(
+        { id: 'r4', type: 'session-cost-rate' },
+        { data: { cost: { total_usd: 1 } }, sessionDurationMs: dFresh2 },
+        DEFAULT_SETTINGS,
+      ),
+    ).toBe('$--/hr');
+  });
+
+  it('wires resolveTranscriptPath into resolveTokenSpeed for omitted and mismatched transcript paths and missed-transition recovery', () => {
+    const dir = makeTmpDir();
+    const cacheDir = path.join(dir, 'speed-cache');
+    const inWidget = getWidget('input-speed')!;
+    const outWidget = getWidget('output-speed')!;
+    const totalWidget = getWidget('total-speed')!;
+
+    // 1. Cold-start with ONLY conversation_id (no transcript_path)
+    const convId = 'speed-conv-only';
+    const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T05:00:00Z',
+          input_tokens: 1500,
+          cache_read_tokens: 500,
+          output_tokens: 500,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'GENERIC',
+          created_at: '2026-12-08T05:00:05Z',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const coldData: StatusJSON = {
+      conversation_id: convId,
+      agent_state: 'idle',
+      context_window: { total_input_tokens: 2000, total_output_tokens: 500 },
+    };
+    const coldSpeed = resolveTokenSpeed(coldData, { cacheDir, baseDirs: [dir] });
+    expect(coldSpeed).toEqual({ inputTps: 400, outputTps: 100, totalTps: 500, source: 'transcript' });
+    expect(inWidget.render({ id: 'i1', type: 'input-speed' }, { data: coldData, tokenSpeed: coldSpeed }, DEFAULT_SETTINGS)).toBe('In: 400 tok/s');
+    expect(outWidget.render({ id: 'o1', type: 'output-speed' }, { data: coldData, tokenSpeed: coldSpeed }, DEFAULT_SETTINGS)).toBe('Out: 100 tok/s');
+    expect(totalWidget.render({ id: 't1', type: 'total-speed' }, { data: coldData, tokenSpeed: coldSpeed }, DEFAULT_SETTINGS)).toBe('Speed: 500 tok/s');
+
+    // 2. Cold-start with mismatched legacy .gemini/antigravity/brain/<id>/transcript.jsonl
+    const legacyConv = 'speed-legacy-swap';
+    const geminiRoot = path.join(dir, '.gemini');
+    const cliLogsDir = path.join(geminiRoot, 'antigravity-cli', 'brain', legacyConv, '.system_generated', 'logs');
+    fs.mkdirSync(cliLogsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cliLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T05:01:00Z',
+          input_tokens: 3000,
+          output_tokens: 600,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'GENERIC',
+          created_at: '2026-12-08T05:01:10Z',
+        }),
+      ].join('\n') + '\n',
+    );
+    const legacyData: StatusJSON = {
+      conversation_id: legacyConv,
+      transcript_path: path.join(geminiRoot, 'antigravity', 'brain', legacyConv, 'transcript.jsonl'),
+      agent_state: 'idle',
+      context_window: { total_input_tokens: 3000, total_output_tokens: 600 },
+    };
+    const legacySpeed = resolveTokenSpeed(legacyData, { cacheDir, baseDirs: [] });
+    expect(legacySpeed).toEqual({ inputTps: 300, outputTps: 60, totalTps: 360, source: 'transcript' });
+    expect(inWidget.render({ id: 'i2', type: 'input-speed' }, { data: legacyData, tokenSpeed: legacySpeed }, DEFAULT_SETTINGS)).toBe('In: 300 tok/s');
+    expect(outWidget.render({ id: 'o2', type: 'output-speed' }, { data: legacyData, tokenSpeed: legacySpeed }, DEFAULT_SETTINGS)).toBe('Out: 60 tok/s');
+    expect(totalWidget.render({ id: 't2', type: 'total-speed' }, { data: legacyData, tokenSpeed: legacySpeed }, DEFAULT_SETTINGS)).toBe('Speed: 360 tok/s');
+
+    // 3. Missed-transition recovery via getLatestPlannerStartMs with transcript_path omitted
+    const missedConv = 'speed-missed-conv';
+    const missedLogs = path.join(dir, 'brain', missedConv, '.system_generated', 'logs');
+    fs.mkdirSync(missedLogs, { recursive: true });
+    const missedTranscript = path.join(missedLogs, 'transcript.jsonl');
+    const t0 = 1_700_000_000_000;
+    fs.writeFileSync(
+      missedTranscript,
+      `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(t0 - 10_000).toISOString() })}\n`,
+    );
+
+    resolveTokenSpeed(
+      {
+        conversation_id: missedConv,
+        agent_state: 'idle',
+        context_window: { total_input_tokens: 1000, total_output_tokens: 100 },
+      },
+      { now: t0, cacheDir, baseDirs: [dir] },
+    );
+
+    // Planner started 4s after t0 without an intermediate working tick; idle tick at t0 + 9s
+    fs.appendFileSync(
+      missedTranscript,
+      `${JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(t0 + 4_000).toISOString() })}\n`,
+    );
+    const missedRes = resolveTokenSpeed(
+      {
+        conversation_id: missedConv,
+        agent_state: 'idle',
+        context_window: { total_input_tokens: 3000, total_output_tokens: 600 },
+      },
+      { now: t0 + 9_000, cacheDir, baseDirs: [dir] },
+    );
+    expect(missedRes).not.toBeNull();
+    expect(missedRes!.source).toBe('live');
+    expect(missedRes!.inputTps).toBeCloseTo(400, 3);
+    expect(missedRes!.outputTps).toBeCloseTo(100, 3);
+    expect(missedRes!.totalTps).toBeCloseTo(500, 3);
   });
 });

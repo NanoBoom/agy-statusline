@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { TokenSpeedMetrics } from '../types/RenderContext';
 import type { StatusJSON } from '../types/StatusJSON';
-import { getLatestPlannerStartMs, getTranscriptTokenSpeeds } from './transcript';
+import { getLatestPlannerStartMs, getTranscriptTokenSpeeds, resolveTranscriptPath } from './transcript';
 
 const SPEED_CACHE_VERSION = 1;
 const MIN_MEASURE_MS = 200;
@@ -31,6 +31,7 @@ export interface ResolveTokenSpeedOptions {
   now?: number;
   cacheDir?: string;
   skipDiskCache?: boolean;
+  baseDirs?: string[];
 }
 
 const memorySpeedCache = new Map<string, SpeedState>();
@@ -138,9 +139,10 @@ export function resolveTokenSpeed(
   const curIn = finiteNumberOrNull(data.context_window?.total_input_tokens);
   const curOut = finiteNumberOrNull(data.context_window?.total_output_tokens);
   const sessionKey = data.conversation_id || data.session_id || data.transcript_path || null;
+  const transcriptPath = resolveTranscriptPath(data, options?.baseDirs);
 
   if (!sessionKey) {
-    const fallback = getTranscriptTokenSpeeds(data.transcript_path);
+    const fallback = getTranscriptTokenSpeeds(transcriptPath);
     return fallback ? { ...fallback, source: 'transcript' } : null;
   }
 
@@ -181,7 +183,7 @@ export function resolveTokenSpeed(
       lastTotalTps: null,
     };
 
-    const seeded = seedFromTranscript(fresh, data.transcript_path);
+    const seeded = seedFromTranscript(fresh, transcriptPath);
     persist(fresh);
     return seeded
       ? {
@@ -234,7 +236,7 @@ export function resolveTokenSpeed(
     } else {
       let effectiveStartMs = state.windowStartMs;
       if (effectiveStartMs === null) {
-        const plannerStartMs = getLatestPlannerStartMs(data.transcript_path);
+        const plannerStartMs = getLatestPlannerStartMs(transcriptPath);
         if (
           plannerStartMs !== null &&
           plannerStartMs >= state.updatedAt - 1000 &&
@@ -315,8 +317,8 @@ export function resolveTokenSpeed(
     }
   }
 
-  if (!hasAnyTps(state) && data.transcript_path) {
-    if (seedFromTranscript(state, data.transcript_path)) {
+  if (!hasAnyTps(state) && transcriptPath) {
+    if (seedFromTranscript(state, transcriptPath)) {
       source = 'transcript';
     }
   }
