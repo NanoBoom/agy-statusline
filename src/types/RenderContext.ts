@@ -57,6 +57,7 @@ export interface RenderContext {
   customCommandCacheTtlSeconds?: number;
   sessionDurationMs?: number | null;
   tokenSpeed?: TokenSpeedMetrics | null;
+  thinkingEffort?: string | null;
   lineIndex?: number;
   globalSeparatorIndex?: number;
   globalPowerlineThemeIndex?: number;

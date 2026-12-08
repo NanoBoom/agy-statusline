@@ -11,13 +11,23 @@
     "bin",
     "dist",
     "README.md",
+    "README.zh-CN.md",
     "THIRD-PARTY-NOTICES"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NanoBoom/agy-statusline.git"
+  },
+  "homepage": "https://github.com/NanoBoom/agy-statusline#readme",
+  "bugs": {
+    "url": "https://github.com/NanoBoom/agy-statusline/issues"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepare": "npm run build",
     "dev": "node scripts/build.mjs && node bin/agy-statusline.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

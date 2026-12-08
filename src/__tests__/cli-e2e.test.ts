@@ -370,6 +370,77 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
     expect(freshSecond).toMatch(/^⏱ [1-9]\d*s \| \$--\/hr \| In: -- tok\/s \| Out: -- tok\/s \| Speed: -- tok\/s$/);
   });
 
+  it('renders thinking-effort under Orchestrator via transcript fallback, placeholder, and unavailable hide state', () => {
+    const dir = tmpDir();
+    fs.writeFileSync(
+      path.join(dir, 'plugin.json'),
+      JSON.stringify({
+        version: 4,
+        lines: [
+          [
+            { id: '1', type: 'model' },
+            { id: '2', type: 'separator' },
+            { id: '3', type: 'thinking-effort' },
+          ],
+        ],
+      }),
+    );
+
+    // 1. With transcript PLANNER_RESPONSE model -> Effort: high
+    const convId = 'e2e-orchestrator-effort';
+    const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high' })}\n`,
+    );
+
+    const withTranscriptOut = runCli(
+      dir,
+      ['render'],
+      JSON.stringify({
+        conversation_id: convId,
+        model: { id: 'Orchestrator (Neon)', display_name: 'Orchestrator (Neon)' },
+      }),
+    ).trim();
+    expect(withTranscriptOut).toBe('Orchestrator (Neon) | Effort: high');
+
+    // 2. Without transcript -> Effort: --
+    const withoutTranscriptOut = runCli(
+      dir,
+      ['render'],
+      JSON.stringify({
+        conversation_id: 'e2e-orchestrator-no-transcript',
+        model: { id: 'Orchestrator (Neon)', display_name: 'Orchestrator (Neon)' },
+      }),
+    ).trim();
+    expect(withoutTranscriptOut).toBe('Orchestrator (Neon) | Effort: --');
+
+    // 3. With hide: unavailable -> hides widget and collapses separator
+    fs.writeFileSync(
+      path.join(dir, 'plugin.json'),
+      JSON.stringify({
+        version: 4,
+        lines: [
+          [
+            { id: '1', type: 'model' },
+            { id: '2', type: 'separator' },
+            { id: '3', type: 'thinking-effort', metadata: { hide: 'unavailable' } },
+          ],
+        ],
+      }),
+    );
+    const hiddenOut = runCli(
+      dir,
+      ['render'],
+      JSON.stringify({
+        conversation_id: 'e2e-orchestrator-no-transcript',
+        model: { id: 'Orchestrator (Neon)', display_name: 'Orchestrator (Neon)' },
+      }),
+    ).trim();
+    expect(hiddenOut).toBe('Orchestrator (Neon)');
+  });
+
   it('keeps React and Ink out of the entry dist/agy-statusline.js render chunk', () => {
     const entryBundle = fs.readFileSync(path.join(rootDir, 'dist', 'agy-statusline.js'), 'utf8');
     expect(entryBundle).not.toMatch(/from\s+["']ink["']/);

@@ -19,7 +19,7 @@ import {
 } from './utils/config';
 import { buildConfigWarningBadge, renderAllLines } from './utils/renderer';
 import { resolveTokenSpeed } from './utils/token-speed';
-import { getSessionDurationMs } from './utils/transcript';
+import { getSessionDurationMs, resolveThinkingEffort } from './utils/transcript';
 
 const VERSION = '1.0.0';
 
@@ -108,8 +108,12 @@ async function runRender(noColorFlag: boolean): Promise<void> {
   const needsSpeed = settings.lines.some((line) =>
     line.some((w) => ['input-speed', 'output-speed', 'total-speed'].includes(w.type)),
   );
+  const needsEffort = settings.lines.some((line) =>
+    line.some((w) => w.type === 'thinking-effort'),
+  );
   const sessionDurationMs = needsClock ? getSessionDurationMs(data) : null;
   const tokenSpeed = needsSpeed ? resolveTokenSpeed(data) : null;
+  const thinkingEffort = needsEffort ? resolveThinkingEffort(data) : null;
 
   const lines = renderAllLines(
     settings,
@@ -123,6 +127,7 @@ async function runRender(noColorFlag: boolean): Promise<void> {
       customCommandCacheTtlSeconds: settings.customCommandCacheTtlSeconds,
       sessionDurationMs,
       tokenSpeed,
+      thinkingEffort,
     },
     {
       warningBadge: loadErr ? buildConfigWarningBadge(settings.colorLevel) : undefined,

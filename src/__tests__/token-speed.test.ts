@@ -8,9 +8,12 @@ import type { StatusJSON } from '../types/StatusJSON';
 import { clearTokenSpeedCache, resolveTokenSpeed } from '../utils/token-speed';
 import {
   clearSessionClockCache,
+  extractEffortFromModelName,
   getLatestPlannerStartMs,
+  getLatestTranscriptEffort,
   getSessionDurationMs,
   getTranscriptTokenSpeeds,
+  resolveThinkingEffort,
   resolveTranscriptPath,
 } from '../utils/transcript';
 import { getWidget } from '../widgets/registry';
@@ -992,5 +995,120 @@ describe('transcript & widget fallback regressions', () => {
     expect(missedRes!.inputTps).toBeCloseTo(400, 3);
     expect(missedRes!.outputTps).toBeCloseTo(100, 3);
     expect(missedRes!.totalTps).toBeCloseTo(500, 3);
+  });
+});
+
+describe('extractEffortFromModelName, getLatestTranscriptEffort & resolveThinkingEffort', () => {
+  it('extracts effort levels from parenthesized and delimited model names without false positives', () => {
+    expect(extractEffortFromModelName('Gemini 4 Neon (High)')).toBe('high');
+    expect(extractEffortFromModelName('Gemini 4 Neon (XHigh)')).toBe('xhigh');
+    expect(extractEffortFromModelName('Claude Opus 5.5 (Low)')).toBe('low');
+    expect(extractEffortFromModelName('gemini-4-neon-high')).toBe('high');
+    expect(extractEffortFromModelName('gemini-4-neon-xhigh')).toBe('xhigh');
+    expect(extractEffortFromModelName('claude_sonnet_medium')).toBe('medium');
+    expect(extractEffortFromModelName('model/max')).toBe('max');
+
+    expect(extractEffortFromModelName('Orchestrator (Neon)')).toBeNull();
+    expect(extractEffortFromModelName('gemini-pro-orchestrator-neon')).toBeNull();
+    expect(extractEffortFromModelName('gemini-3.8-pro')).toBeNull();
+    expect(extractEffortFromModelName('maximus')).toBeNull();
+    expect(extractEffortFromModelName('')).toBeNull();
+    expect(extractEffortFromModelName(null)).toBeNull();
+  });
+
+  it('resolves transcript effort from latest PLANNER_RESPONSE and stops when latest model has no effort', () => {
+    const dir = makeTmpDir();
+    const t1 = path.join(dir, 't1.jsonl');
+    fs.writeFileSync(
+      t1,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-08T05:00:00Z' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-low' }),
+        JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh' }),
+        JSON.stringify({ step_index: 3, type: 'GENERIC' }),
+      ].join('\n') + '\n',
+    );
+    expect(getLatestTranscriptEffort(t1)).toBe('xhigh');
+
+    // If the latest PLANNER_RESPONSE uses a model without effort, do NOT fall back to older turns
+    const t2 = path.join(dir, 't2.jsonl');
+    fs.writeFileSync(
+      t2,
+      [
+        JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-pro-orchestrator-neon' }),
+      ].join('\n') + '\n',
+    );
+    expect(getLatestTranscriptEffort(t2)).toBeNull();
+
+    // Direct entry.effort or object entry.model.effort takes precedence
+    const t3 = path.join(dir, 't3.jsonl');
+    fs.writeFileSync(
+      t3,
+      `${JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', effort: 'max', model: 'gemini-4-neon-low' })}\n`,
+    );
+    expect(getLatestTranscriptEffort(t3)).toBe('max');
+    expect(getLatestTranscriptEffort(path.join(dir, 'missing.jsonl'))).toBeNull();
+  });
+
+  it('follows full resolveThinkingEffort precedence chain and conversation_id lookup', () => {
+    const dir = makeTmpDir();
+    const convId = 'effort-conv-1';
+    const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high' })}\n`,
+    );
+
+    // 1. Explicit model.effort wins over model name and transcript
+    expect(
+      resolveThinkingEffort(
+        {
+          conversation_id: convId,
+          model: { id: 'gemini-4-neon-low', display_name: 'Gemini 4 Neon (Medium)', effort: 'xhigh' },
+        },
+        [dir],
+      ),
+    ).toBe('xhigh');
+
+    // 2. model.display_name / model.id / string model parsed before transcript
+    expect(
+      resolveThinkingEffort(
+        { conversation_id: convId, model: { display_name: 'Gemini 4 Neon (Medium)' } },
+        [dir],
+      ),
+    ).toBe('medium');
+    expect(
+      resolveThinkingEffort(
+        { conversation_id: convId, model: { id: 'gemini-4-neon-low', display_name: 'Custom Model' } },
+        [dir],
+      ),
+    ).toBe('low');
+    expect(
+      resolveThinkingEffort({ conversation_id: convId, model: 'Claude Opus 5.5 (Max)' }, [dir]),
+    ).toBe('max');
+
+    // 3. Orchestrator (Neon) has no effort in model field -> resolves from conversation_id transcript
+    expect(
+      resolveThinkingEffort(
+        {
+          conversation_id: convId,
+          model: { id: 'Orchestrator (Neon)', display_name: 'Orchestrator (Neon)' },
+        },
+        [dir],
+      ),
+    ).toBe('high');
+
+    // 4. Missing transcript -> null
+    expect(
+      resolveThinkingEffort(
+        {
+          conversation_id: 'non-existent-conv',
+          model: { id: 'Orchestrator (Neon)', display_name: 'Orchestrator (Neon)' },
+        },
+        [dir],
+      ),
+    ).toBeNull();
   });
 });

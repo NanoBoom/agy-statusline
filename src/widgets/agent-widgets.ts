@@ -11,6 +11,7 @@ import type {
 import { getColorAnsiCode } from '../utils/colors';
 import { getColorLevelString } from '../types/ColorLevel';
 import { formatCount, resolveNumberFormat } from '../utils/number-format';
+import { resolveThinkingEffort } from '../utils/transcript';
 import { getHideModifierText, isHidden, toggleHideState } from './shared/hideable';
 import { PREVIEW_DATA } from './shared/preview-data';
 import { PLACEHOLDER_VALUE, formatRawOrLabeledValue } from './shared/raw-or-labeled';
@@ -129,12 +130,13 @@ const EFFORT_COLORS: Record<string, string> = {
   low: 'green',
   medium: 'yellow',
   high: 'brightCyan',
+  xhigh: 'magenta',
   max: 'brightMagenta',
 };
 
 export class ThinkingEffortWidget implements Widget {
   getDefaultColor(): string { return 'cyan'; }
-  getDescription(): string { return 'Model reasoning effort level (low, medium, high, max)'; }
+  getDescription(): string { return 'Model reasoning effort level (low, medium, high, xhigh, max)'; }
   getDisplayName(): string { return 'Thinking Effort'; }
   getCategory(): string { return 'Antigravity'; }
   supportsRawValue(): boolean { return true; }
@@ -143,13 +145,20 @@ export class ThinkingEffortWidget implements Widget {
   colorsOnlyItsRuns(item: WidgetItem): boolean {
     return item.metadata?.effortColors !== 'false';
   }
+  getHideableStates(): HideableState[] {
+    return [{ key: 'unavailable', label: 'Hide when unavailable' }];
+  }
   getCustomKeybinds(): CustomKeybind[] {
     return [{ key: 'e', label: '(e)ffort colors', action: 'toggle-colors' }];
   }
   getEditorDisplay(item: WidgetItem): WidgetEditorDisplay {
+    const mods = [
+      item.rawValue ? 'raw' : '',
+      getHideModifierText(item, this.getHideableStates()) ?? '',
+    ].filter(Boolean);
     return {
       displayText: this.getDisplayName(),
-      modifierText: item.rawValue ? '(raw)' : undefined,
+      modifierText: mods.length ? `(${mods.join(', ')})` : undefined,
     };
   }
   handleEditorAction(action: string, item: WidgetItem): WidgetItem | null {
@@ -158,9 +167,19 @@ export class ThinkingEffortWidget implements Widget {
     return { ...item, metadata: { ...(item.metadata ?? {}), effortColors: cur ? 'false' : 'true' } };
   }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
-    const model = context.isPreview ? PREVIEW_DATA.model : context.data?.model;
-    const effort = typeof model === 'object' && model ? model.effort : undefined;
-    if (!effort) return null;
+    const effort = context.isPreview
+      ? (typeof PREVIEW_DATA.model === 'object' && PREVIEW_DATA.model ? PREVIEW_DATA.model.effort : null)
+      : (context.thinkingEffort !== undefined
+          ? context.thinkingEffort
+          : resolveThinkingEffort(context.data));
+
+    if (!effort) {
+      if (!context.isPreview && isHidden(item, 'unavailable', this.getHideableStates())) {
+        return null;
+      }
+      return formatRawOrLabeledValue(item, this.getLabelPrefix(), PLACEHOLDER_VALUE);
+    }
+
     let display = effort;
     if (item.metadata?.effortColors !== 'false') {
       const code = getColorAnsiCode(EFFORT_COLORS[effort.toLowerCase()], getColorLevelString(settings.colorLevel));

@@ -529,4 +529,86 @@ describe('Antigravity, Context, Quota, Workspace & Custom Widgets', () => {
     expect(renderOne('exceeds-200k', emptyCtx)).toBeNull();
     expect(renderOne('tool-confirmation', emptyCtx)).toBeNull();
   });
+
+  it('handles thinking-effort fallback chain, xhigh color, placeholders, and unavailable hide state', () => {
+    const dir = makeTmpDir();
+    const transcript = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcript,
+      `${JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high' })}\n`,
+    );
+
+    const widget = getWidget('thinking-effort')!;
+    expect(widget.getEditorDisplay({ id: 'e1', type: 'thinking-effort' })).toEqual({
+      displayText: 'Thinking Effort',
+      modifierText: undefined,
+    });
+    expect(
+      widget.getEditorDisplay({
+        id: 'e2',
+        type: 'thinking-effort',
+        rawValue: true,
+        metadata: { hide: 'unavailable' },
+      }),
+    ).toEqual({
+      displayText: 'Thinking Effort',
+      modifierText: '(raw, hide: unavailable)',
+    });
+
+    // xhigh color formatting
+    const xhighRendered = renderOne('thinking-effort', {
+      data: { model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)', effort: 'xhigh' } },
+    });
+    expect(xhighRendered).toBe('Effort: \x1b[38;5;96mxhigh\x1b[39m');
+
+    // Model display_name / id / string fallback
+    expect(
+      renderOne(
+        'thinking-effort',
+        { data: { model: { display_name: 'Gemini 4 Neon (Medium)' } } },
+        { metadata: { effortColors: 'false' } },
+      ),
+    ).toBe('Effort: medium');
+    expect(
+      renderOne(
+        'thinking-effort',
+        { data: { model: { id: 'gemini-4-neon-low' } } },
+        { metadata: { effortColors: 'false' } },
+      ),
+    ).toBe('Effort: low');
+    expect(
+      renderOne(
+        'thinking-effort',
+        { data: { model: 'Claude Opus 5.5 (Max)' } },
+        { metadata: { effortColors: 'false' } },
+      ),
+    ).toBe('Effort: max');
+
+    // Orchestrator (Neon) falls back to transcript.jsonl
+    expect(
+      renderOne(
+        'thinking-effort',
+        {
+          data: {
+            transcript_path: transcript,
+            model: { id: 'Orchestrator (Neon)', display_name: 'Orchestrator (Neon)' },
+          },
+        },
+        { metadata: { effortColors: 'false' } },
+      ),
+    ).toBe('Effort: high');
+
+    // Precomputed context.thinkingEffort = null renders placeholder without re-reading transcript
+    const unavailableCtx: RenderContext = {
+      data: {
+        transcript_path: transcript,
+        model: { id: 'Orchestrator (Neon)', display_name: 'Orchestrator (Neon)' },
+      },
+      thinkingEffort: null,
+    };
+    expect(renderOne('thinking-effort', unavailableCtx)).toBe('Effort: --');
+    expect(renderOne('thinking-effort', unavailableCtx, { rawValue: true })).toBe('--');
+    expect(renderOne('thinking-effort', unavailableCtx, { metadata: { label: 'Think: ' } })).toBe('Think: --');
+    expect(renderOne('thinking-effort', unavailableCtx, { metadata: { hide: 'unavailable' } })).toBeNull();
+  });
 });

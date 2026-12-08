@@ -167,6 +167,93 @@ export function getLatestPlannerStartMs(transcriptPath: string | null | undefine
   return null;
 }
 
+const PAREN_EFFORT_RE = /(?:^|\s)\((low|medium|high|xhigh|max)\)\s*$/i;
+const DELIMITED_EFFORT_RE = /(?:^|[-_/: ])(low|medium|high|xhigh|max)$/i;
+
+/**
+ * Extracts a reasoning effort level from a model ID or display name suffix
+ * (e.g. "Gemini 4 Neon (High)" or "gemini-4-neon-high" -> "high").
+ */
+export function extractEffortFromModelName(name: string | null | undefined): string | null {
+  if (typeof name !== 'string') return null;
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+
+  const parenMatch = PAREN_EFFORT_RE.exec(trimmed);
+  if (parenMatch?.[1]) {
+    return parenMatch[1].toLowerCase();
+  }
+
+  const delimitedMatch = DELIMITED_EFFORT_RE.exec(trimmed);
+  if (delimitedMatch?.[1]) {
+    return delimitedMatch[1].toLowerCase();
+  }
+
+  return null;
+}
+
+/**
+ * Reads the effort level from the latest `PLANNER_RESPONSE` entry in `transcript.jsonl`.
+ * Stops immediately once the latest `PLANNER_RESPONSE` with model/effort metadata is inspected.
+ */
+export function getLatestTranscriptEffort(transcriptPath: string | null | undefined): string | null {
+  if (!transcriptPath) return null;
+  const entries = readTailTranscriptEntries(transcriptPath, 262_144);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!entry || entry.type !== 'PLANNER_RESPONSE') continue;
+
+    if (typeof entry.effort === 'string' && entry.effort.trim()) {
+      return entry.effort.trim();
+    }
+
+    if (typeof entry.model === 'string' && entry.model.trim()) {
+      return extractEffortFromModelName(entry.model);
+    }
+
+    if (entry.model && typeof entry.model === 'object' && !Array.isArray(entry.model)) {
+      const modelObj = entry.model as { effort?: unknown; display_name?: unknown; id?: unknown };
+      if (typeof modelObj.effort === 'string' && modelObj.effort.trim()) {
+        return modelObj.effort.trim();
+      }
+      const displayName = typeof modelObj.display_name === 'string' ? modelObj.display_name.trim() : '';
+      const id = typeof modelObj.id === 'string' ? modelObj.id.trim() : '';
+      if (displayName || id) {
+        return extractEffortFromModelName(displayName) ?? extractEffortFromModelName(id);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves reasoning effort from `data.model` (`effort`, `display_name`, `id`, or string)
+ * and falls back to the latest `PLANNER_RESPONSE` in the resolved conversation transcript.
+ */
+export function resolveThinkingEffort(
+  data: StatusJSON | undefined,
+  baseDirsOverride?: string[],
+): string | null {
+  if (!data) return null;
+
+  const model = data.model;
+  if (typeof model === 'object' && model !== null) {
+    if (typeof model.effort === 'string' && model.effort.trim()) {
+      return model.effort.trim();
+    }
+    const fromDisplay = extractEffortFromModelName(model.display_name);
+    if (fromDisplay) return fromDisplay;
+    const fromId = extractEffortFromModelName(model.id);
+    if (fromId) return fromId;
+  } else if (typeof model === 'string') {
+    const fromStr = extractEffortFromModelName(model);
+    if (fromStr) return fromStr;
+  }
+
+  const transcriptPath = resolveTranscriptPath(data, baseDirsOverride);
+  return getLatestTranscriptEffort(transcriptPath);
+}
+
 export interface GetSessionDurationOptions {
   now?: number;
   cacheDir?: string;
