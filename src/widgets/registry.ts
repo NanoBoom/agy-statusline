@@ -91,6 +91,10 @@ import {
   JjWorkspaceWidget,
 } from './jj-widgets';
 import {
+  Gemini5hQuotaWidget,
+  GeminiWeeklyQuotaWidget,
+  Other5hQuotaWidget,
+  OtherWeeklyQuotaWidget,
   QuotaBarWidget,
   QuotaResetTimerWidget,
   QuotaWidget,
@@ -156,7 +160,10 @@ export const WIDGET_MANIFEST: WidgetManifestEntry[] = [
   { type: 'total-speed', create: () => new TotalSpeedWidget() },
 
   // Quota & Cost
-  { type: 'quota', create: () => new QuotaWidget() },
+  { type: 'gemini-5h-quota', create: () => new Gemini5hQuotaWidget() },
+  { type: 'gemini-weekly-quota', create: () => new GeminiWeeklyQuotaWidget() },
+  { type: 'other-5h-quota', create: () => new Other5hQuotaWidget() },
+  { type: 'other-weekly-quota', create: () => new OtherWeeklyQuotaWidget() },
   { type: 'quota-bar', create: () => new QuotaBarWidget() },
   { type: 'quota-reset-timer', create: () => new QuotaResetTimerWidget() },
   { type: 'session-cost', create: () => new SessionCostWidget() },
@@ -248,6 +255,14 @@ export const WIDGET_ALIASES: Record<string, string> = {
   'claude-account-email': 'account-email',
   'reset-timer': 'quota-reset-timer',
   'weekly-reset-timer': 'quota-reset-timer',
+  'quota-gemini-5h': 'gemini-5h-quota',
+  'quota-gemini-weekly': 'gemini-weekly-quota',
+  'quota-other-5h': 'other-5h-quota',
+  'quota-other-weekly': 'other-weekly-quota',
+  '3p-5h-quota': 'other-5h-quota',
+  '3p-weekly-quota': 'other-weekly-quota',
+  'quota-3p-5h': 'other-5h-quota',
+  'quota-3p-weekly': 'other-weekly-quota',
   'git-pr': 'git-review',
   'worktree-name': 'git-worktree',
   'worktree-branch': 'git-worktree-branch',
@@ -259,6 +274,10 @@ const widgetRegistry = new Map<WidgetItemType, Widget>(
   WIDGET_MANIFEST.map((entry) => [entry.type, entry.create()]),
 );
 
+const legacyWidgetRegistry = new Map<WidgetItemType, Widget>([
+  ['quota', new QuotaWidget()],
+]);
+
 const layoutWidgetTypes = new Set(LAYOUT_WIDGET_MANIFEST.map((e) => e.type));
 
 export function resolveWidgetType(type: string): string {
@@ -266,12 +285,13 @@ export function resolveWidgetType(type: string): string {
 }
 
 export function getWidget(type: string): Widget | null {
-  return widgetRegistry.get(resolveWidgetType(type)) ?? null;
+  const resolved = resolveWidgetType(type);
+  return widgetRegistry.get(resolved) ?? legacyWidgetRegistry.get(resolved) ?? null;
 }
 
 export function isKnownWidgetType(type: string): boolean {
   const resolved = resolveWidgetType(type);
-  return widgetRegistry.has(resolved) || layoutWidgetTypes.has(resolved);
+  return widgetRegistry.has(resolved) || legacyWidgetRegistry.has(resolved) || layoutWidgetTypes.has(resolved);
 }
 
 export function widgetPreservesColors(item: WidgetItem): boolean {

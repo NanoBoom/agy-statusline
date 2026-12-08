@@ -6,9 +6,16 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_SETTINGS } from '../types/Settings';
 import type { RenderContext } from '../types/RenderContext';
 import { clearCustomCommandCache } from '../utils/custom-command';
+import { importConfigObject } from '../utils/config';
 import { clearGitCache, getGitData } from '../utils/git';
 import { parseJjDiffStat } from '../utils/jj';
-import { getWidget, getWidgetCatalog, WIDGET_MANIFEST, LAYOUT_WIDGET_MANIFEST } from '../widgets/registry';
+import {
+  getWidget,
+  getWidgetCatalog,
+  isKnownWidgetType,
+  WIDGET_MANIFEST,
+  LAYOUT_WIDGET_MANIFEST,
+} from '../widgets/registry';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -287,5 +294,109 @@ describe('Antigravity, Context, Quota, Workspace & Custom Widgets', () => {
     expect(getWidget('git-pr')).toBe(getWidget('git-review'));
     expect(getWidget('worktree-mode')).toBe(getWidget('git-worktree-mode'));
     expect(getWidget('worktree-original-branch')).toBe(getWidget('git-worktree-original-branch'));
+  });
+
+  it('renders split quota widgets (gemini-5h, gemini-weekly, other-5h, other-weekly) and keeps legacy quota compatible', () => {
+    const ctx: RenderContext = {
+      data: {
+        quota: {
+          'gemini-5h': { remaining_fraction: 0.48 },
+          'gemini-weekly': { remaining_fraction: 0.46 },
+          '3p-5h': { remaining_fraction: 1 },
+          '3p-weekly': { remaining_fraction: 0.925 },
+        },
+      },
+    };
+
+    expect(renderOne('gemini-5h-quota', ctx)).toBe('Gemini 5h: 48%');
+    expect(renderOne('gemini-weekly-quota', ctx)).toBe('Gemini Weekly: 46%');
+    expect(renderOne('other-5h-quota', ctx)).toBe('Other 5h: 100%');
+    expect(renderOne('other-weekly-quota', ctx)).toBe('Other Weekly: 92.5%');
+
+    // rawValue, custom label, inverse, progress modes
+    expect(renderOne('gemini-5h-quota', ctx, { rawValue: true })).toBe('48%');
+    expect(renderOne('gemini-5h-quota', ctx, { metadata: { label: 'G5h ' } })).toBe('G5h 48%');
+    expect(renderOne('gemini-5h-quota', ctx, { metadata: { inverse: 'true' } })).toBe('Gemini 5h Used: 52%');
+    expect(renderOne('gemini-5h-quota', ctx, { metadata: { display: 'progress-short' } })).toMatch(/^Gemini 5h: [█░]{8} 48%$/);
+    expect(renderOne('gemini-5h-quota', ctx, { metadata: { display: 'progress' } })).toMatch(/^Gemini 5h: [█░]{16} 48%$/);
+
+    // disabled, remaining_amount, and missing bucket
+    const edgeCtx: RenderContext = {
+      data: {
+        quota: {
+          'gemini-5h': { disabled: true },
+          'gemini-weekly': { remaining_amount: 1200 },
+        },
+      },
+    };
+    expect(renderOne('gemini-5h-quota', edgeCtx)).toBe('Gemini 5h: disabled');
+    expect(renderOne('gemini-weekly-quota', edgeCtx)).toBe('Gemini Weekly: 1200');
+    expect(renderOne('other-5h-quota', edgeCtx)).toBeNull();
+    expect(renderOne('other-weekly-quota', edgeCtx)).toBeNull();
+
+    // Fallback matching & bare 'weekly' exclusion
+    const fallbackCtx: RenderContext = {
+      data: {
+        quota: {
+          'other-5h': { remaining_fraction: 0.75 },
+          'gpt-weekly': { remaining_fraction: 0.6 },
+        },
+      },
+    };
+    expect(renderOne('other-5h-quota', fallbackCtx)).toBe('Other 5h: 75%');
+    expect(renderOne('other-weekly-quota', fallbackCtx)).toBe('Other Weekly: 60%');
+
+    const bareWeeklyCtx: RenderContext = {
+      data: {
+        quota: {
+          weekly: { remaining_fraction: 0.5 },
+        },
+      },
+    };
+    expect(renderOne('other-weekly-quota', bareWeeklyCtx)).toBeNull();
+
+    // Preview mode renders all 4 split widgets
+    expect(renderOne('gemini-5h-quota', { isPreview: true })).toBe('Gemini 5h: 72%');
+    expect(renderOne('gemini-weekly-quota', { isPreview: true })).toBe('Gemini Weekly: 86%');
+    expect(renderOne('other-5h-quota', { isPreview: true })).toBe('Other 5h: 100%');
+    expect(renderOne('other-weekly-quota', { isPreview: true })).toBe('Other Weekly: 94%');
+
+    // Catalog excludes legacy 'quota' while keeping backward compatibility
+    const catalogTypes = new Set(getWidgetCatalog(DEFAULT_SETTINGS).map((c) => c.type));
+    expect(catalogTypes.has('gemini-5h-quota')).toBe(true);
+    expect(catalogTypes.has('gemini-weekly-quota')).toBe(true);
+    expect(catalogTypes.has('other-5h-quota')).toBe(true);
+    expect(catalogTypes.has('other-weekly-quota')).toBe(true);
+    expect(catalogTypes.has('quota')).toBe(false);
+
+    expect(getWidget('quota')).toBeTruthy();
+    expect(isKnownWidgetType('quota')).toBe(true);
+    const imported = importConfigObject({
+      version: 4,
+      lines: [[{ id: 'legacy-q', type: 'quota' }]],
+    });
+    expect(imported.warnings).toEqual([]);
+    expect(imported.settings.lines[0]?.[0]?.type).toBe('quota');
+
+    // Aliases
+    expect(getWidget('quota-gemini-5h')).toBe(getWidget('gemini-5h-quota'));
+    expect(getWidget('quota-gemini-weekly')).toBe(getWidget('gemini-weekly-quota'));
+    expect(getWidget('quota-other-5h')).toBe(getWidget('other-5h-quota'));
+    expect(getWidget('quota-other-weekly')).toBe(getWidget('other-weekly-quota'));
+    expect(getWidget('3p-5h-quota')).toBe(getWidget('other-5h-quota'));
+    expect(getWidget('3p-weekly-quota')).toBe(getWidget('other-weekly-quota'));
+
+    // Editor actions & display
+    const g5hWidget = getWidget('gemini-5h-quota')!;
+    const cycled1 = g5hWidget.handleEditorAction?.('cycle-display', { id: 'q1', type: 'gemini-5h-quota' });
+    expect(cycled1?.metadata?.display).toBe('progress-short');
+    const cycled2 = g5hWidget.handleEditorAction?.('cycle-display', cycled1!);
+    expect(cycled2?.metadata?.display).toBe('progress');
+    const inverted = g5hWidget.handleEditorAction?.('toggle-inverse', cycled2!);
+    expect(inverted?.metadata?.inverse).toBe('true');
+    expect(g5hWidget.getEditorDisplay(inverted!)).toEqual({
+      displayText: 'Gemini 5h Quota',
+      modifierText: '(progress, used)',
+    });
   });
 });

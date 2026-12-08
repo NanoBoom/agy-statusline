@@ -1,5 +1,6 @@
 import type { RenderContext } from '../types/RenderContext';
 import type { Settings } from '../types/Settings';
+import type { QuotaBucket } from '../types/StatusJSON';
 import type {
   CustomKeybind,
   HideableState,
@@ -104,6 +105,169 @@ export class QuotaWidget implements Widget {
     if (parts.length === 0) return null;
     return formatRawOrLabeledValue(item, this.getLabelPrefix(item), parts.join(' / '));
   }
+}
+
+type QuotaBucketSlot = 'gemini-5h' | 'gemini-weekly' | 'other-5h' | 'other-weekly';
+
+const EXACT_QUOTA_KEYS: Record<QuotaBucketSlot, readonly string[]> = {
+  'gemini-5h': ['gemini-5h'],
+  'gemini-weekly': ['gemini-weekly'],
+  'other-5h': ['3p-5h', 'other-5h'],
+  'other-weekly': ['3p-weekly', 'other-weekly'],
+};
+
+function isRenderableQuotaBucket(bucket: QuotaBucket | null | undefined): bucket is QuotaBucket {
+  if (!bucket || typeof bucket !== 'object') return false;
+  if (bucket.disabled === true) return true;
+  if (typeof bucket.remaining_fraction === 'number' && Number.isFinite(bucket.remaining_fraction)) return true;
+  if (typeof bucket.remaining_amount === 'number' && Number.isFinite(bucket.remaining_amount)) return true;
+  return false;
+}
+
+function findQuotaBucket(
+  quota: Record<string, QuotaBucket | null | undefined>,
+  slot: QuotaBucketSlot,
+): QuotaBucket | null {
+  for (const exactKey of EXACT_QUOTA_KEYS[slot]) {
+    if (Object.hasOwn(quota, exactKey)) {
+      const candidate = quota[exactKey];
+      if (isRenderableQuotaBucket(candidate)) return candidate;
+    }
+  }
+
+  const isGemini = slot.startsWith('gemini-');
+  const windowPattern = slot.endsWith('-5h') ? /(?:^|[-_])5h(?:$|[-_])/i : /(?:^|[-_])weekly(?:$|[-_])/i;
+
+  for (const [key, bucket] of Object.entries(quota)) {
+    if (!isRenderableQuotaBucket(bucket)) continue;
+    const lower = key.toLowerCase();
+    if (isGemini) {
+      if (lower.includes('gemini') && windowPattern.test(lower)) return bucket;
+    } else if (!lower.includes('gemini') && (lower.includes('-') || lower.includes('_')) && windowPattern.test(lower)) {
+      return bucket;
+    }
+  }
+
+  return null;
+}
+
+function formatSingleQuotaBucketValue(
+  bucket: QuotaBucket,
+  item: WidgetItem,
+  settings: Settings,
+): string | null {
+  if (bucket.disabled) return 'disabled';
+
+  const inverse = item.metadata?.inverse === 'true';
+  const display = item.metadata?.display ?? 'percent';
+
+  if (typeof bucket.remaining_fraction === 'number' && Number.isFinite(bucket.remaining_fraction)) {
+    const pctFmt = resolveNumberFormat('percent', item, settings);
+    const remPct = Math.min(100, Math.max(0, bucket.remaining_fraction * 100));
+    const pct = inverse ? Math.max(0, 100 - remPct) : remPct;
+    const pctText = formatPercent(pct, pctFmt, 1);
+    if (display === 'progress') {
+      return `${makeUsageProgressBar(pct, 16)} ${pctText}`;
+    }
+    if (display === 'progress-short') {
+      return `${makeUsageProgressBar(pct, 8)} ${pctText}`;
+    }
+    return pctText;
+  }
+
+  if (typeof bucket.remaining_amount === 'number' && Number.isFinite(bucket.remaining_amount)) {
+    const countFmt = resolveNumberFormat('count', item, settings);
+    return formatCount(bucket.remaining_amount, countFmt);
+  }
+
+  return null;
+}
+
+abstract class ScopedQuotaWidget implements Widget {
+  protected abstract getSlot(): QuotaBucketSlot;
+  protected abstract getRemainingLabelPrefix(): string;
+  protected abstract getUsedLabelPrefix(): string;
+
+  abstract getDescription(): string;
+  abstract getDisplayName(): string;
+
+  getDefaultColor(): string { return 'magenta'; }
+  getCategory(): string { return 'Quota & Cost'; }
+  supportsRawValue(): boolean { return true; }
+  supportsColors(): boolean { return true; }
+  supportsNumberFormat(): boolean { return true; }
+  getLabelPrefix(item: WidgetItem): string {
+    return item.metadata?.inverse === 'true' ? this.getUsedLabelPrefix() : this.getRemainingLabelPrefix();
+  }
+  getCustomKeybinds(): CustomKeybind[] {
+    return [
+      { key: 'p', label: '(p)rogress/percent', action: 'cycle-display' },
+      { key: 'u', label: '(u)sed/remaining', action: 'toggle-inverse' },
+    ];
+  }
+  getEditorDisplay(item: WidgetItem): WidgetEditorDisplay {
+    const mods: string[] = [];
+    if (item.metadata?.display && item.metadata.display !== 'percent') mods.push(item.metadata.display);
+    if (item.metadata?.inverse === 'true') mods.push('used');
+    return { displayText: this.getDisplayName(), modifierText: mods.length ? `(${mods.join(', ')})` : undefined };
+  }
+  handleEditorAction(action: string, item: WidgetItem): WidgetItem | null {
+    if (action === 'cycle-display') {
+      const modes = ['percent', 'progress-short', 'progress'];
+      const cur = item.metadata?.display ?? 'percent';
+      const next = modes[(modes.indexOf(cur) + 1) % modes.length];
+      return { ...item, metadata: { ...(item.metadata ?? {}), display: next } };
+    }
+    if (action === 'toggle-inverse') {
+      const next = item.metadata?.inverse === 'true' ? 'false' : 'true';
+      return { ...item, metadata: { ...(item.metadata ?? {}), inverse: next } };
+    }
+    return null;
+  }
+  render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
+    const quota = context.isPreview ? PREVIEW_DATA.quota : context.data?.quota;
+    if (!quota || typeof quota !== 'object') return null;
+
+    const bucket = findQuotaBucket(quota, this.getSlot());
+    if (!bucket) return null;
+
+    const value = formatSingleQuotaBucketValue(bucket, item, settings);
+    if (value === null) return null;
+
+    return formatRawOrLabeledValue(item, this.getLabelPrefix(item), value);
+  }
+}
+
+export class Gemini5hQuotaWidget extends ScopedQuotaWidget {
+  protected getSlot(): QuotaBucketSlot { return 'gemini-5h'; }
+  protected getRemainingLabelPrefix(): string { return 'Gemini 5h: '; }
+  protected getUsedLabelPrefix(): string { return 'Gemini 5h Used: '; }
+  getDescription(): string { return 'Antigravity Gemini 5-hour rolling quota (remaining percentage or credits)'; }
+  getDisplayName(): string { return 'Gemini 5h Quota'; }
+}
+
+export class GeminiWeeklyQuotaWidget extends ScopedQuotaWidget {
+  protected getSlot(): QuotaBucketSlot { return 'gemini-weekly'; }
+  protected getRemainingLabelPrefix(): string { return 'Gemini Weekly: '; }
+  protected getUsedLabelPrefix(): string { return 'Gemini Weekly Used: '; }
+  getDescription(): string { return 'Antigravity Gemini weekly quota (remaining percentage or credits)'; }
+  getDisplayName(): string { return 'Gemini Weekly Quota'; }
+}
+
+export class Other5hQuotaWidget extends ScopedQuotaWidget {
+  protected getSlot(): QuotaBucketSlot { return 'other-5h'; }
+  protected getRemainingLabelPrefix(): string { return 'Other 5h: '; }
+  protected getUsedLabelPrefix(): string { return 'Other 5h Used: '; }
+  getDescription(): string { return 'Antigravity other/3p (Claude/GPT) 5-hour rolling quota (remaining percentage or credits)'; }
+  getDisplayName(): string { return 'Other 5h Quota'; }
+}
+
+export class OtherWeeklyQuotaWidget extends ScopedQuotaWidget {
+  protected getSlot(): QuotaBucketSlot { return 'other-weekly'; }
+  protected getRemainingLabelPrefix(): string { return 'Other Weekly: '; }
+  protected getUsedLabelPrefix(): string { return 'Other Weekly Used: '; }
+  getDescription(): string { return 'Antigravity other/3p (Claude/GPT) weekly quota (remaining percentage or credits)'; }
+  getDisplayName(): string { return 'Other Weekly Quota'; }
 }
 
 export class QuotaResetTimerWidget implements Widget {

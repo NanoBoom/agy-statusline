@@ -41,6 +41,21 @@ export const PREVIEW_DATA: StatusJSON = {
       reset_time: '2026-12-14T00:00:00Z',
       reset_in_seconds: 518400,
     },
+    'gemini-5h': {
+      remaining_fraction: 0.72,
+      reset_time: '2026-12-08T10:00:00Z',
+      reset_in_seconds: 10800,
+    },
+    '3p-weekly': {
+      remaining_fraction: 0.94,
+      reset_time: '2026-12-14T00:00:00Z',
+      reset_in_seconds: 518400,
+    },
+    '3p-5h': {
+      remaining_fraction: 1,
+      reset_time: '2026-12-08T10:00:00Z',
+      reset_in_seconds: 18000,
+    },
   },
   agent_state: 'idle',
   vcs: {
