@@ -382,16 +382,40 @@ function renderTokenSpeed(
   context: RenderContext,
   settings: Settings,
   label: string,
+  metricKey: 'inputTps' | 'outputTps' | 'totalTps',
   selectTokens: (cw: NonNullable<typeof PREVIEW_DATA.context_window>) => number | null,
 ): string | null {
-  const cw = context.isPreview ? PREVIEW_DATA.context_window : context.data?.context_window;
-  if (!cw) return null;
-  const tokens = selectTokens(cw);
-  const ms = context.isPreview
-    ? (PREVIEW_DATA.cost?.total_duration_ms ?? 1512000)
-    : (context.sessionDurationMs ?? getSessionDurationMs(context.data));
-  if (tokens === null || typeof ms !== 'number' || !Number.isFinite(ms) || ms < 1000) return null;
-  const tps = tokens / (ms / 1000);
+  let tps: number | null = null;
+
+  if (context.isPreview) {
+    const cw = PREVIEW_DATA.context_window;
+    if (!cw) return null;
+    const tokens = selectTokens(cw);
+    const ms = PREVIEW_DATA.cost?.total_duration_ms ?? 1512000;
+    if (tokens === null || !Number.isFinite(ms) || ms < 1000) return null;
+    tps = tokens / (ms / 1000);
+  } else {
+    const liveTps = context.tokenSpeed?.[metricKey];
+    if (typeof liveTps === 'number' && Number.isFinite(liveTps) && liveTps > 0) {
+      tps = liveTps;
+    } else {
+      const cw = context.data?.context_window;
+      if (!cw) return null;
+      const tokens = selectTokens(cw);
+      const ms =
+        context.tokenSpeed !== undefined
+          ? (typeof context.data?.cost?.total_duration_ms === 'number' &&
+            Number.isFinite(context.data.cost.total_duration_ms)
+              ? context.data.cost.total_duration_ms
+              : null)
+          : (context.sessionDurationMs ?? getSessionDurationMs(context.data));
+      if (tokens === null || tokens <= 0 || typeof ms !== 'number' || !Number.isFinite(ms) || ms < 1000) {
+        return null;
+      }
+      tps = tokens / (ms / 1000);
+    }
+  }
+
   const fmt = resolveNumberFormat('speed', item, settings);
   const prec = fmt.precision ?? (fmt.style === 'whole' ? 0 : 1);
   const formatted = `${Number(tps.toFixed(prec))} tok/s`;
@@ -400,7 +424,7 @@ function renderTokenSpeed(
 
 export class InputSpeedWidget implements Widget {
   getDefaultColor(): string { return 'cyan'; }
-  getDescription(): string { return 'Average input token throughput (tok/s)'; }
+  getDescription(): string { return 'Recent input token throughput (tok/s)'; }
   getDisplayName(): string { return 'Input Speed'; }
   getCategory(): string { return 'Tokens'; }
   supportsRawValue(): boolean { return true; }
@@ -409,13 +433,20 @@ export class InputSpeedWidget implements Widget {
   getLabelPrefix(): string { return 'In: '; }
   getEditorDisplay(): WidgetEditorDisplay { return { displayText: this.getDisplayName() }; }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
-    return renderTokenSpeed(item, context, settings, this.getLabelPrefix(), (cw) => cw.total_input_tokens ?? null);
+    return renderTokenSpeed(
+      item,
+      context,
+      settings,
+      this.getLabelPrefix(),
+      'inputTps',
+      (cw) => cw.total_input_tokens ?? null,
+    );
   }
 }
 
 export class OutputSpeedWidget implements Widget {
   getDefaultColor(): string { return 'green'; }
-  getDescription(): string { return 'Average output token throughput (tok/s)'; }
+  getDescription(): string { return 'Recent output token throughput (tok/s)'; }
   getDisplayName(): string { return 'Output Speed'; }
   getCategory(): string { return 'Tokens'; }
   supportsRawValue(): boolean { return true; }
@@ -424,7 +455,14 @@ export class OutputSpeedWidget implements Widget {
   getLabelPrefix(): string { return 'Out: '; }
   getEditorDisplay(): WidgetEditorDisplay { return { displayText: this.getDisplayName() }; }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
-    return renderTokenSpeed(item, context, settings, this.getLabelPrefix(), (cw) => cw.total_output_tokens ?? null);
+    return renderTokenSpeed(
+      item,
+      context,
+      settings,
+      this.getLabelPrefix(),
+      'outputTps',
+      (cw) => cw.total_output_tokens ?? null,
+    );
   }
 }
 
@@ -439,8 +477,13 @@ export class TotalSpeedWidget implements Widget {
   getLabelPrefix(): string { return 'Speed: '; }
   getEditorDisplay(): WidgetEditorDisplay { return { displayText: this.getDisplayName() }; }
   render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
-    return renderTokenSpeed(item, context, settings, this.getLabelPrefix(), (cw) =>
-      sumFinite(cw.total_input_tokens, cw.total_output_tokens),
+    return renderTokenSpeed(
+      item,
+      context,
+      settings,
+      this.getLabelPrefix(),
+      'totalTps',
+      (cw) => sumFinite(cw.total_input_tokens, cw.total_output_tokens),
     );
   }
 }

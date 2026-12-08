@@ -40,6 +40,13 @@ export interface JjContextData {
   revision?: string | null;
 }
 
+export interface TokenSpeedMetrics {
+  inputTps: number | null;
+  outputTps: number | null;
+  totalTps: number | null;
+  source?: 'live' | 'transcript' | 'session';
+}
+
 export interface RenderContext {
   data?: StatusJSON;
   rawData?: Record<string, unknown>;
@@ -49,6 +56,7 @@ export interface RenderContext {
   gitCacheTtlSeconds?: number;
   customCommandCacheTtlSeconds?: number;
   sessionDurationMs?: number | null;
+  tokenSpeed?: TokenSpeedMetrics | null;
   lineIndex?: number;
   globalSeparatorIndex?: number;
   globalPowerlineThemeIndex?: number;

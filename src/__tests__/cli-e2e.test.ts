@@ -28,6 +28,7 @@ function runCli(dir: string, args: string[], input?: string): string {
       NO_COLOR: '1',
       AGY_STATUSLINE_CONFIG: path.join(dir, 'plugin.json'),
       AGY_STATUSLINE_SETTINGS: path.join(dir, 'agy-settings.json'),
+      AGY_STATUSLINE_CACHE_DIR: path.join(dir, 'cache'),
     },
     input: input ?? '',
     encoding: 'utf8',
@@ -93,6 +94,102 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
     runCli(dir, ['uninstall']);
     const afterUninstall = JSON.parse(fs.readFileSync(path.join(dir, 'agy-settings.json'), 'utf8'));
     expect(afterUninstall.statusLine).toBeUndefined();
+  });
+
+  it('renders output-speed and total-speed via transcript fallback and live delta tracking', async () => {
+    const dir = tmpDir();
+    const pluginCfg = path.join(dir, 'plugin.json');
+    fs.writeFileSync(
+      pluginCfg,
+      JSON.stringify({
+        version: 4,
+        lines: [
+          [
+            { id: '1', type: 'output-speed' },
+            { id: '2', type: 'separator' },
+            { id: '3', type: 'total-speed' },
+          ],
+        ],
+      }),
+    );
+
+    const transcript = path.join(dir, 'transcript.jsonl');
+    const longFirstLine = JSON.stringify({
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-08T05:00:00Z',
+      content: 'a'.repeat(10_000),
+    });
+    fs.writeFileSync(
+      transcript,
+      [
+        longFirstLine,
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T05:00:01Z',
+          input_tokens: 1000,
+          cache_read_tokens: 1000,
+          output_tokens: 500,
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'GENERIC',
+          created_at: '2026-12-08T05:00:06Z',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // 1. Cold-start transcript fallback with >8KB first line: 500/5 = 100 tok/s out, 2500/5 = 500 tok/s total
+    const coldOut = runCli(
+      dir,
+      ['render'],
+      JSON.stringify({
+        conversation_id: 'e2e-speed',
+        agent_state: 'idle',
+        transcript_path: transcript,
+        context_window: { total_input_tokens: 2000, total_output_tokens: 500 },
+      }),
+    ).trim();
+    expect(coldOut).toBe('Out: 100 tok/s | Speed: 500 tok/s');
+
+    // 2. Live turn measurement: working -> wait >= 250ms -> idle with +600 output tokens
+    runCli(
+      dir,
+      ['render'],
+      JSON.stringify({
+        conversation_id: 'e2e-speed',
+        agent_state: 'working',
+        transcript_path: transcript,
+        context_window: { total_input_tokens: 2000, total_output_tokens: 500 },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 280));
+    const liveOut = runCli(
+      dir,
+      ['render'],
+      JSON.stringify({
+        conversation_id: 'e2e-speed',
+        agent_state: 'idle',
+        transcript_path: transcript,
+        context_window: { total_input_tokens: 2300, total_output_tokens: 1100 },
+      }),
+    ).trim();
+    expect(liveOut).toMatch(/^Out: \d+(\.\d+)? tok\/s \| Speed: \d+(\.\d+)? tok\/s$/);
+    expect(liveOut).not.toBe('Out: 100 tok/s | Speed: 500 tok/s');
+
+    // 3. Subsequent idle call with no token growth stays locked to the exact same rendered output
+    const lockedOut = runCli(
+      dir,
+      ['render'],
+      JSON.stringify({
+        conversation_id: 'e2e-speed',
+        agent_state: 'idle',
+        transcript_path: transcript,
+        context_window: { total_input_tokens: 2300, total_output_tokens: 1100 },
+      }),
+    ).trim();
+    expect(lockedOut).toBe(liveOut);
   });
 
   it('keeps React and Ink out of the entry dist/agy-statusline.js render chunk', () => {
