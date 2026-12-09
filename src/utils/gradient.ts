@@ -1,17 +1,9 @@
-export interface Rgb {
-  r: number;
-  g: number;
-  b: number;
-}
+import type { ColorLevelString } from '../types/Settings';
 
-interface Oklab {
-  L: number;
-  a: number;
-  b: number;
-}
+export interface Rgb { r: number; g: number; b: number }
 
-const GRADIENT_PREFIX = 'gradient:';
-const HEX_PATTERN = /^[0-9A-Fa-f]{6}$/;
+const PREFIX = 'gradient:';
+const HEX_RE = /^[0-9A-Fa-f]{6}$/;
 
 export const GRADIENT_PRESETS: Record<string, string[]> = {
   atlas: ['#feac5e', '#c779d0', '#4bc0c8'],
@@ -28,142 +20,122 @@ export const GRADIENT_PRESETS: Record<string, string[]> = {
   rainbow: ['#ff0000', '#ffff00', '#00ff00', '#00ffff', '#0000ff', '#ff00ff', '#ff0000'],
   pastel: ['#aee9d8', '#cdeeb0', '#f6f0a8', '#f7c8a8', '#f3aecb', '#c3b6f0', '#aee9d8'],
 };
+export const GRADIENT_PRESET_NAMES = Object.keys(GRADIENT_PRESETS);
 
-export const GRADIENT_PRESET_NAMES: string[] = Object.keys(GRADIENT_PRESETS);
+const LIN_MAX = 4095;
+let srgbToLin: Float64Array | null = null;
+let linToSrgb: Uint8Array | null = null;
 
-export function isGradientSpec(value: string | undefined): boolean {
-  return value?.startsWith(GRADIENT_PREFIX) ?? false;
+function ensureLuts(): [Float64Array, Uint8Array] {
+  if (!srgbToLin) {
+    srgbToLin = new Float64Array(256);
+    for (let i = 0; i < 256; i++) {
+      const n = i / 255;
+      srgbToLin[i] = n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+    }
+    linToSrgb = new Uint8Array(LIN_MAX + 1);
+    for (let i = 0; i <= LIN_MAX; i++) {
+      const c = i / LIN_MAX;
+      linToSrgb[i] = Math.round(Math.min(1, Math.max(0, c <= 0.0031308 ? 12.92 * c : 1.055 * (c ** (1 / 2.4)) - 0.055)) * 255);
+    }
+  }
+  return [srgbToLin, linToSrgb!];
 }
 
-function hexToRgb(hex: string): Rgb | null {
-  if (!HEX_PATTERN.test(hex)) return null;
-  return {
-    r: Number.parseInt(hex.slice(0, 2), 16),
-    g: Number.parseInt(hex.slice(2, 4), 16),
-    b: Number.parseInt(hex.slice(4, 6), 16),
-  };
+export const isGradientSpec = (value: string | undefined): boolean => value !== undefined && value.startsWith(PREFIX);
+
+export function rgbToAnsi256(r: number, g: number, b: number): number {
+  if (r === g && g === b) return r < 8 ? 16 : r > 248 ? 231 : Math.round(((r - 8) / 247) * 24) + 232;
+  return 16 + 36 * Math.round((r / 255) * 5) + 6 * Math.round((g / 255) * 5) + Math.round((b / 255) * 5);
 }
 
-function resolveStopToRgb(stop: string): Rgb | null {
-  if (stop.startsWith('hex:')) return hexToRgb(stop.slice(4));
-  if (stop.startsWith('#')) return hexToRgb(stop.slice(1));
-  return hexToRgb(stop);
+const parsedCache = new Map<string, Rgb[] | null>();
+const lutCache = new WeakMap<Rgb[], { tc?: string[]; a256?: string[] }>();
+
+/** Precomputes a 256-step ANSI escape table in Oklab space for O(1) per-character gradient rendering. */
+export function getGradientLut(stops: Rgb[], is256: boolean): string[] {
+  let entry = lutCache.get(stops);
+  if (!entry) { entry = {}; lutCache.set(stops, entry); }
+  const existing = is256 ? entry.a256 : entry.tc;
+  if (existing) return existing;
+
+  const [toLin, toSrgb] = ensureLuts();
+  const count = stops.length;
+  const lab = new Float64Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const lr = toLin[stops[i].r & 255], lg = toLin[stops[i].g & 255], lb = toLin[stops[i].b & 255];
+    const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+    const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+    const s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+    const o = i * 3;
+    lab[o] = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s;
+    lab[o + 1] = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
+    lab[o + 2] = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+  }
+
+  const lb = (c: number) => (c <= 0 ? 0 : c >= 1 ? 255 : toSrgb[(c * LIN_MAX + 0.5) | 0]);
+  const lut: string[] = new Array(256);
+  for (let i = 0; i < 256; i++) {
+    const scaled = (i / 255) * (count - 1);
+    const idx = scaled >= count - 1 ? count - 2 : scaled | 0;
+    const lt = scaled - idx, o = idx * 3;
+    const L = lab[o] + (lab[o + 3] - lab[o]) * lt;
+    const a = lab[o + 1] + (lab[o + 4] - lab[o + 1]) * lt;
+    const b = lab[o + 2] + (lab[o + 5] - lab[o + 2]) * lt;
+    const l = L + 0.3963377774 * a + 0.2158037573 * b;
+    const m = L - 0.1055613458 * a - 0.0638541728 * b;
+    const s = L - 0.0894841775 * a - 1.291485548 * b;
+    const l3 = l * l * l, m3 = m * m * m, s3 = s * s * s;
+    const r = lb(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3);
+    const g = lb(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3);
+    const bv = lb(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3);
+    lut[i] = is256 ? `\x1b[38;5;${rgbToAnsi256(r, g, bv)}m` : `\x1b[38;2;${r};${g};${bv}m`;
+  }
+  if (is256) entry.a256 = lut; else entry.tc = lut;
+  return lut;
 }
 
 export function parseGradientSpec(value: string | undefined): Rgb[] | null {
-  if (!value?.startsWith(GRADIENT_PREFIX)) return null;
-  const body = value.slice(GRADIENT_PREFIX.length).trim();
+  if (!value || !value.startsWith(PREFIX)) return null;
+  const cached = parsedCache.get(value);
+  if (cached !== undefined) return cached;
+  const body = value.slice(PREFIX.length).trim();
   if (!body) return null;
-
-  const preset = GRADIENT_PRESETS[body.toLowerCase()];
-  const rawStops = preset ?? body.split(body.includes(',') ? ',' : '-');
-
-  const stops = rawStops
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-    .map(resolveStopToRgb)
-    .filter((rgb): rgb is Rgb => rgb !== null);
-
-  return stops.length >= 2 ? stops : null;
-}
-
-function srgbToLinear(channel: number): number {
-  const n = channel / 255;
-  return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
-}
-
-function linearToSrgb(channel: number): number {
-  const v = channel <= 0.0031308 ? 12.92 * channel : 1.055 * (channel ** (1 / 2.4)) - 0.055;
-  return Math.round(Math.min(1, Math.max(0, v)) * 255);
-}
-
-function rgbToOklab(rgb: Rgb): Oklab {
-  const lr = srgbToLinear(rgb.r);
-  const lg = srgbToLinear(rgb.g);
-  const lb = srgbToLinear(rgb.b);
-
-  const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
-  const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
-  const s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
-
-  return {
-    L: 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
-    a: 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
-    b: 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
-  };
-}
-
-function oklabToRgb(lab: Oklab): Rgb {
-  const l = (lab.L + 0.3963377774 * lab.a + 0.2158037573 * lab.b) ** 3;
-  const m = (lab.L - 0.1055613458 * lab.a - 0.0638541728 * lab.b) ** 3;
-  const s = (lab.L - 0.0894841775 * lab.a - 1.291485548 * lab.b) ** 3;
-
-  return {
-    r: linearToSrgb(+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
-    g: linearToSrgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
-    b: linearToSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
-  };
-}
-
-export function interpolateOklab(stops: Rgb[], t: number): Rgb {
-  if (stops.length === 0) return { r: 255, g: 255, b: 255 };
-  if (stops.length === 1) return stops[0];
-  const clamped = Math.min(1, Math.max(0, t));
-  const scaled = clamped * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const localT = scaled - idx;
-  const a = rgbToOklab(stops[idx]);
-  const b = rgbToOklab(stops[idx + 1]);
-  return oklabToRgb({
-    L: a.L + (b.L - a.L) * localT,
-    a: a.a + (b.a - a.a) * localT,
-    b: a.b + (b.b - a.b) * localT,
-  });
-}
-
-export function rgbToAnsi256(rgb: Rgb): number {
-  if (rgb.r === rgb.g && rgb.g === rgb.b) {
-    if (rgb.r < 8) return 16;
-    if (rgb.r > 248) return 231;
-    return Math.round(((rgb.r - 8) / 247) * 24) + 232;
+  const raw = GRADIENT_PRESETS[body.toLowerCase()] ?? body.split(body.includes(',') ? ',' : '-');
+  const stops: Rgb[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const s = raw[i].trim();
+    const hex = s.startsWith('hex:') ? s.slice(4) : s.startsWith('#') ? s.slice(1) : s;
+    if (HEX_RE.test(hex)) {
+      const n = Number.parseInt(hex, 16);
+      stops.push({ r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 });
+    }
   }
-  const r6 = Math.round((rgb.r / 255) * 5);
-  const g6 = Math.round((rgb.g / 255) * 5);
-  const b6 = Math.round((rgb.b / 255) * 5);
-  return 16 + 36 * r6 + 6 * g6 + b6;
+  const result = stops.length >= 2 ? stops : null;
+  if (parsedCache.size < 128) parsedCache.set(value, result);
+  return result;
 }
 
-export function gradientCodeAt(
-  stops: Rgb[],
-  t: number,
-  colorLevel: 'none' | 'ansi16' | 'ansi256' | 'truecolor',
-): string {
-  if (colorLevel === 'none' || colorLevel === 'ansi16' || stops.length === 0) return '';
-  const rgb = interpolateOklab(stops, t);
-  if (colorLevel === 'ansi256') {
-    return `\x1b[38;5;${rgbToAnsi256(rgb)}m`;
-  }
-  return `\x1b[38;2;${rgb.r};${rgb.g};${rgb.b}m`;
-}
+let lazySegmenter: Intl.Segmenter | null = null;
+export const getSegmenter = (): Intl.Segmenter => (lazySegmenter ??= new Intl.Segmenter());
 
-const segmenter = new Intl.Segmenter();
-
-export function applyGradientToText(
-  text: string,
-  stops: Rgb[],
-  colorLevel: 'none' | 'ansi16' | 'ansi256' | 'truecolor',
-): string {
-  if (!text || stops.length < 2 || colorLevel === 'none' || colorLevel === 'ansi16') {
-    return text;
-  }
-  const clusters = [...segmenter.segment(text)].map((s) => s.segment);
-  if (clusters.length <= 1) {
-    const code = gradientCodeAt(stops, 0, colorLevel);
-    return code ? `${code}${text}\x1b[39m` : text;
-  }
+function applyGradientUnicode(text: string, lut: string[]): string {
+  const clusters: string[] = [];
+  for (const seg of getSegmenter().segment(text)) clusters.push(seg.segment);
+  if (clusters.length <= 1) return lut[0] + text + '\x1b[39m';
+  const scale = 255 / (clusters.length - 1);
   let out = '';
-  for (let i = 0; i < clusters.length; i++) {
-    out += gradientCodeAt(stops, i / (clusters.length - 1), colorLevel) + clusters[i];
-  }
-  return `${out}\x1b[39m`;
+  for (let i = 0; i < clusters.length; i++) out += lut[(i * scale + 0.5) | 0] + clusters[i];
+  return out + '\x1b[39m';
+}
+
+export function applyGradientToText(text: string, stops: Rgb[], colorLevel: ColorLevelString): string {
+  if (!text || stops.length < 2 || colorLevel === 'none' || colorLevel === 'ansi16') return text;
+  const len = text.length, lut = getGradientLut(stops, colorLevel === 'ansi256');
+  for (let i = 0; i < len; i++) if (text.charCodeAt(i) >= 0x80) return applyGradientUnicode(text, lut);
+  if (len === 1) return lut[0] + text + '\x1b[39m';
+  const scale = 255 / (len - 1);
+  let out = '';
+  for (let i = 0; i < len; i++) out += lut[(i * scale + 0.5) | 0] + text[i];
+  return out + '\x1b[39m';
 }

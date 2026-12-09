@@ -1,594 +1,317 @@
-import { getColorLevelString, type ColorLevel } from '../types/ColorLevel';
+import {
+  getColorLevelString,
+  type ColorLevel,
+  type ColorLevelString,
+  type DefaultPaddingSide,
+  type Settings,
+  type WidgetItem,
+} from '../types/Settings';
 import type { RenderContext } from '../types/RenderContext';
-import type { DefaultPaddingSide, Settings } from '../types/Settings';
-import type { WidgetItem } from '../types/Widget';
-import {
-  getWidget,
-  widgetColorsOnlyItsRuns,
-  widgetPreservesColors,
-} from '../widgets/registry';
-import {
-  applyLineGradient,
-  getVisibleText,
-  getVisibleWidth,
-  sanitizeTerminalText,
-  stripSgrCodes,
-  truncateStyledText,
-} from './ansi';
-import {
-  applyColors,
-  applyParensDim,
-  bgToFg,
-  getPowerlineTheme,
-  restoreForegroundAfterRuns,
-} from './colors';
+import { getWidget } from '../widgets/registry';
+import { applyLineGradient, getVisibleWidth, sanitizeAndWidth, sanitizeTerminalText, stripSgrCodes, truncateStyledText } from './ansi';
+import { applyColors, applyParensDim, bgToFg, getPowerlineTheme, restoreForegroundAfterRuns } from './colors';
 import { isGradientSpec, parseGradientSpec } from './gradient';
 
 export interface PreRenderedWidget {
   item: WidgetItem;
   content: string | null;
   defaultColor: string;
+  preservesColors?: boolean;
+  colorsRuns?: boolean;
+  width?: number;
 }
 
-function hasForegroundOverride(settings: Settings): boolean {
-  return Boolean(settings.overrideForegroundColor && settings.overrideForegroundColor !== 'none');
-}
+const hasOver = (v: string | undefined): boolean => Boolean(v && v !== 'none');
+const padSides = (pad: string, side: DefaultPaddingSide | undefined): [string, string] =>
+  !pad ? ['', ''] : side === 'left' ? [pad, ''] : side === 'right' ? ['', pad] : [pad, pad];
 
-function hasBackgroundOverride(settings: Settings): boolean {
-  return Boolean(settings.overrideBackgroundColor && settings.overrideBackgroundColor !== 'none');
-}
+export const buildConfigWarningBadge = (colorLevel: ColorLevel): string =>
+  applyColors('⚠ invalid config', 'red', undefined, true, getColorLevelString(colorLevel));
 
-function resolvePaddingSides(
-  padding: string,
-  side: DefaultPaddingSide | undefined,
-): { leading: string; trailing: string } {
-  if (!padding) return { leading: '', trailing: '' };
-  if (side === 'left') return { leading: padding, trailing: '' };
-  if (side === 'right') return { leading: '', trailing: padding };
-  return { leading: padding, trailing: padding };
-}
-
-export function buildConfigWarningBadge(colorLevel: ColorLevel): string {
-  return applyColors('⚠ invalid config', 'red', undefined, true, getColorLevelString(colorLevel));
-}
-
-export function preRenderAllWidgets(
-  lines: WidgetItem[][],
-  settings: Settings,
-  context: RenderContext,
-): PreRenderedWidget[][] {
-  return lines.map((line) =>
-    line.map((item) => {
+export function preRenderAllWidgets(lines: WidgetItem[][], settings: Settings, context: RenderContext): PreRenderedWidget[][] {
+  const out: PreRenderedWidget[][] = new Array(lines.length);
+  for (let r = 0; r < lines.length; r++) {
+    const line = lines[r], row: PreRenderedWidget[] = new Array(line.length);
+    for (let c = 0; c < line.length; c++) {
+      const item = line[c];
       if (item.type === 'separator' || item.type === 'flex-separator') {
-        return { item, content: null, defaultColor: 'brightBlack' };
-      }
-      const widget = getWidget(item.type);
-      if (!widget) {
-        return { item, content: null, defaultColor: 'white' };
-      }
-      const raw = widget.render(item, context, settings);
-      if (raw == null || raw === '') {
-        return { item, content: null, defaultColor: widget.getDefaultColor() };
-      }
-      let sanitized = sanitizeTerminalText(raw);
-      if (item.maxWidth && item.maxWidth > 0 && getVisibleWidth(sanitized) > item.maxWidth) {
-        sanitized = truncateStyledText(sanitized, item.maxWidth, { ellipsis: true });
-      }
-      return {
-        item,
-        content: sanitized || null,
-        defaultColor: widget.getDefaultColor(),
-      };
-    }),
-  );
-}
-
-/**
- * Computes maximum visible width per Powerline segment column across all lines for `autoAlign`.
- */
-export function calculateMaxWidthsFromPreRendered(
-  preRenderedLines: PreRenderedWidget[][],
-  settings: Settings,
-): number[] {
-  if (!settings.powerline.enabled || !settings.powerline.autoAlign) return [];
-  const padding = settings.defaultPadding ?? ' ';
-  const { leading, trailing } = resolvePaddingSides(padding, settings.defaultPaddingSide);
-  const maxWidths: number[] = [];
-
-  for (const line of preRenderedLines) {
-    let col = 0;
-    for (let i = 0; i < line.length; i++) {
-      const entry = line[i];
-      if (!entry?.content) continue;
-      if (entry.item.excludeFromAutoAlign) {
-        col++;
+        row[c] = { item, content: null, defaultColor: 'brightBlack' };
         continue;
       }
+      const w = getWidget(item.type);
+      if (!w) { row[c] = { item, content: null, defaultColor: 'white' }; continue; }
+      const raw = w.render(item, context, settings);
+      if (!raw) { row[c] = { item, content: null, defaultColor: w.getDefaultColor() }; continue; }
+      let { text: san, width } = sanitizeAndWidth(raw);
+      if (item.maxWidth && item.maxWidth > 0 && width > item.maxWidth) {
+        san = truncateStyledText(san, item.maxWidth, { ellipsis: true, knownWidth: width });
+        width = getVisibleWidth(san);
+      }
+      row[c] = {
+        item, content: san || null, defaultColor: w.getDefaultColor(), width,
+        preservesColors: w.preservesRenderedColors?.(item) ?? false,
+        colorsRuns: w.colorsOnlyItsRuns?.(item) ?? false,
+      };
+    }
+    out[r] = row;
+  }
+  return out;
+}
+
+export function calculateMaxWidthsFromPreRendered(preLines: PreRenderedWidget[][], settings: Settings): number[] {
+  if (!settings.powerline.enabled || !settings.powerline.autoAlign) return [];
+  const [lead, trail] = padSides(settings.defaultPadding ?? ' ', settings.defaultPaddingSide);
+  const leadW = lead ? getVisibleWidth(lead) : 0, trailW = trail ? getVisibleWidth(trail) : 0;
+  const maxW: number[] = [];
+  for (let r = 0; r < preLines.length; r++) {
+    const line = preLines[r];
+    let col = 0;
+    for (let i = 0; i < line.length; i++) {
+      const e = line[i];
+      if (!e?.content) continue;
+      if (e.item.excludeFromAutoAlign) { col++; continue; }
       const prev = i > 0 ? line[i - 1] : undefined;
-      const omitLead = prev?.item.merge === 'no-padding' && Boolean(prev.content);
-      const omitTrail = entry.item.merge === 'no-padding' && Boolean(line[i + 1]?.content);
-      const fullText = `${omitLead ? '' : leading}${entry.content}${omitTrail ? '' : trailing}`;
-      const w = getVisibleWidth(fullText);
-      maxWidths[col] = Math.max(maxWidths[col] ?? 0, w);
+      const omitL = prev?.item.merge === 'no-padding' && Boolean(prev.content);
+      const omitT = e.item.merge === 'no-padding' && Boolean(line[i + 1]?.content);
+      const w = (e.width ??= getVisibleWidth(e.content)) + (omitL ? 0 : leadW) + (omitT ? 0 : trailW);
+      if (w > (maxW[col] ?? 0)) maxW[col] = w;
       col++;
     }
   }
-  return maxWidths;
+  return maxW;
 }
 
-function styleWidgetContent(
-  rawText: string,
-  item: WidgetItem,
-  defaultColor: string,
-  fgOverride: string | undefined,
-  bgOverride: string | undefined,
-  settings: Settings,
-  colorLevel: 'none' | 'ansi16' | 'ansi256' | 'truecolor',
+function mergesNext(items: WidgetItem[], pre: PreRenderedWidget[], idx: number): boolean {
+  if (!items[idx].merge) return false;
+  for (let j = idx + 1; j < items.length; j++) {
+    const t = items[j].type;
+    if (t === 'flex-separator') return false;
+    if (t === 'separator') continue;
+    if (pre[j]?.content) return true;
+    if (!items[j].merge) return false;
+  }
+  return false;
+}
+
+function styleContent(
+  text: string, pre: PreRenderedWidget, fgIn: string | undefined, bgIn: string | undefined, settings: Settings, lvl: ColorLevelString,
 ): string {
-  let text = rawText;
-  const fgOverridden = hasForegroundOverride(settings);
-  const preservesAllFg = widgetPreservesColors(item) && !fgOverridden;
-  const colorsRuns = widgetColorsOnlyItsRuns(item) && !fgOverridden;
-
-  if (fgOverridden && (widgetPreservesColors(item) || widgetColorsOnlyItsRuns(item))) {
-    text = stripSgrCodes(text);
-  }
-
-  let fgColor: string | undefined;
-  if (fgOverridden) {
-    fgColor = isGradientSpec(settings.overrideForegroundColor)
-      ? undefined // applied post-truncation on full line
-      : settings.overrideForegroundColor;
-  } else if (!preservesAllFg) {
-    fgColor = fgOverride ?? item.color ?? defaultColor;
-  }
-
-  const bgColor = hasBackgroundOverride(settings)
-    ? settings.overrideBackgroundColor
-    : (bgOverride ?? item.backgroundColor);
-
-  const bold = Boolean(settings.globalBold || item.bold);
-  const fullDim = item.dim === true;
-
-  if (colorsRuns && fgColor) {
-    text = restoreForegroundAfterRuns(text, fgColor, colorLevel);
-  }
-
-  if (item.dim === 'parens') {
-    text = applyParensDim(text, colorLevel);
-  }
-
-  return applyColors(text, fgColor, bgColor, bold, colorLevel, fullDim);
+  const item = pre.item, fgOver = hasOver(settings.overrideForegroundColor);
+  if (fgOver && (pre.preservesColors || pre.colorsRuns)) text = stripSgrCodes(text);
+  const fg = fgOver
+    ? (isGradientSpec(settings.overrideForegroundColor) ? undefined : settings.overrideForegroundColor)
+    : (pre.preservesColors ? undefined : (fgIn ?? item.color ?? pre.defaultColor));
+  const bg = hasOver(settings.overrideBackgroundColor) ? settings.overrideBackgroundColor : (bgIn ?? item.backgroundColor);
+  if (pre.colorsRuns && !fgOver && fg) text = restoreForegroundAfterRuns(text, fg, lvl);
+  if (item.dim === 'parens') text = applyParensDim(text, lvl);
+  return applyColors(text, fg, bg, Boolean(settings.globalBold || item.bold), lvl, item.dim === true);
 }
 
-interface RenderedSegment {
-  item: WidgetItem;
-  styled: string;
-  fgColor?: string;
-  bgColor?: string;
-  bold: boolean;
-  dim: boolean;
-  mergesWithNext: boolean;
-  mergeNoPadding: boolean;
-}
-
-function renderPowerlineLine(
-  lineItems: WidgetItem[],
-  settings: Settings,
-  context: RenderContext,
-  preRenderedWidgets: PreRenderedWidget[],
-  preCalculatedMaxWidths: number[],
-): string {
-  const colorLevel = getColorLevelString(settings.colorLevel);
-  const pl = settings.powerline;
-  const theme = getPowerlineTheme(pl.theme ?? 'custom');
-  const levelKey = colorLevel === 'ansi16' ? 1 : colorLevel === 'ansi256' ? 2 : 3;
-  const themeColors = pl.theme && pl.theme !== 'custom' ? theme?.[levelKey] : undefined;
-
-  const separators = pl.separators.length > 0 ? pl.separators : ['\uE0B0'];
-  const invertBgs = pl.separatorInvertBackground ?? [];
-  const startCaps = pl.startCaps ?? [];
-  const endCaps = pl.endCaps ?? [];
-
-  const padding = settings.defaultPadding ?? ' ';
-  const { leading: sideLeading, trailing: sideTrailing } = resolvePaddingSides(
-    padding,
-    settings.defaultPaddingSide,
-  );
-
-  // Split line into groups separated by flex-separator so Powerline segments close and reopen cleanly around flex gaps
-  const groups: { segments: RenderedSegment[] }[] = [{ segments: [] }];
-  let colorIndex = pl.continueThemeAcrossLines ? (context.globalPowerlineThemeIndex ?? 0) : 0;
-
-  for (let i = 0; i < lineItems.length; i++) {
-    const item = lineItems[i];
-    if (item.type === 'flex-separator') {
-      groups.push({ segments: [] });
-      continue;
-    }
-    if (item.type === 'separator') continue;
-
-    const pre = preRenderedWidgets[i];
-    if (!pre?.content) continue;
-
-    // Check merge with next rendered non-separator widget in the same group
-    let mergesWithNext = false;
-    if (item.merge) {
-      for (let j = i + 1; j < lineItems.length; j++) {
-        if (lineItems[j].type === 'flex-separator') break;
-        if (lineItems[j].type === 'separator') continue;
-        if (preRenderedWidgets[j]?.content) {
-          mergesWithNext = true;
-          break;
-        }
-        if (!lineItems[j].merge) break;
-      }
-    }
-
-    const currentGroup = groups[groups.length - 1];
-    const prevSeg = currentGroup.segments[currentGroup.segments.length - 1];
-    const omitLeading = Boolean(prevSeg?.mergeNoPadding && prevSeg.mergesWithNext);
-    const omitTrailing = item.merge === 'no-padding' && mergesWithNext;
-
-    let paddedContent = `${omitLeading ? '' : sideLeading}${pre.content}${omitTrailing ? '' : sideTrailing}`;
-
-    if (pl.autoAlign && !item.excludeFromAutoAlign) {
-      const flatIndex = groups.reduce((acc, g) => acc + g.segments.length, 0);
-      const targetWidth = preCalculatedMaxWidths[flatIndex] ?? 0;
-      const curWidth = getVisibleWidth(paddedContent);
-      if (targetWidth > curWidth) {
-        paddedContent += ' '.repeat(targetWidth - curWidth);
-      }
-    }
-
-    const fgFromTheme = themeColors?.fg[colorIndex % themeColors.fg.length];
-    const bgFromTheme = themeColors?.bg[colorIndex % themeColors.bg.length];
-    const resolvedFg =
-      item.color && pl.theme === 'custom'
-        ? item.color
-        : fgFromTheme ?? item.color ?? (themeColors ? 'brightWhite' : pre.defaultColor);
-    const resolvedBg = hasBackgroundOverride(settings)
-      ? settings.overrideBackgroundColor
-      : (item.backgroundColor && pl.theme === 'custom'
-          ? item.backgroundColor
-          : bgFromTheme ?? item.backgroundColor);
-
-    const styled = styleWidgetContent(
-      paddedContent,
-      item,
-      pre.defaultColor,
-      resolvedFg,
-      resolvedBg,
-      settings,
-      colorLevel,
-    );
-
-    currentGroup.segments.push({
-      item,
-      styled,
-      fgColor: resolvedFg,
-      bgColor: resolvedBg,
-      bold: Boolean(settings.globalBold || item.bold),
-      dim: item.dim === true,
-      mergesWithNext,
-      mergeNoPadding: item.merge === 'no-padding',
-    });
-
-    if (!mergesWithNext) {
-      colorIndex++;
-    }
-  }
-
-  const nonEmptyGroups = groups.filter((g) => g.segments.length > 0);
-  if (nonEmptyGroups.length === 0) return '';
-
-  let sepIdx = context.globalSeparatorIndex ?? 0;
-  let capIdx = context.globalPowerlineStartCapIndex ?? (context.lineIndex ?? 0);
-
-  const renderedGroups = nonEmptyGroups.map((group) => {
-    const out: string[] = [];
-    const firstBg = group.segments[0]?.bgColor;
-    const startCap = startCaps.length > 0 ? startCaps[capIdx % startCaps.length] : '';
-    if (startCap && firstBg) {
-      out.push(applyColors(startCap, bgToFg(firstBg), undefined, false, colorLevel));
-    }
-
-    for (let i = 0; i < group.segments.length; i++) {
-      const seg = group.segments[i];
-      if (i > 0) {
-        const prev = group.segments[i - 1];
-        if (!prev.mergesWithNext) {
-          const sepChar = separators[sepIdx % separators.length] ?? '\uE0B0';
-          const invert = invertBgs[sepIdx % invertBgs.length] ?? false;
-          const sepFg = invert ? bgToFg(seg.bgColor) : bgToFg(prev.bgColor);
-          const sepBg = invert ? prev.bgColor : seg.bgColor;
-          out.push(applyColors(sepChar, sepFg, sepBg, false, colorLevel));
-          sepIdx++;
-        }
-      }
-      out.push(seg.styled);
-    }
-
-    const lastBg = group.segments[group.segments.length - 1]?.bgColor;
-    const endCap =
-      endCaps.length > 0
-        ? endCaps[capIdx % endCaps.length]
-        : separators[sepIdx % separators.length] ?? '\uE0B0';
-    if (endCap && lastBg) {
-      out.push(applyColors(endCap, bgToFg(lastBg), undefined, false, colorLevel));
-    }
-    capIdx++;
-    return out.join('');
-  });
-
-  const terminalWidth = context.terminalWidth ?? context.data?.terminal_width ?? null;
-  let statusLine: string;
-
-  if (renderedGroups.length > 1 && terminalWidth && terminalWidth > 0) {
-    const usedWidth = renderedGroups.reduce((sum, g) => sum + getVisibleWidth(g), 0);
-    const flexCount = renderedGroups.length - 1;
-    const remaining = Math.max(0, terminalWidth - usedWidth);
-    const perGap = Math.floor(remaining / flexCount);
-    const extra = remaining % flexCount;
-    statusLine = renderedGroups
-      .map((g, idx) => (idx < flexCount ? g + ' '.repeat(perGap + (idx < extra ? 1 : 0)) : g))
-      .join('');
+function finishLine(groups: string[], groupWidths: number[], tw: number | null, join: string, settings: Settings, lvl: ColorLevelString): string {
+  let line: string, totalW = -1;
+  if (groups.length > 1 && tw && tw > 0) {
+    let used = 0;
+    for (let i = 0; i < groups.length; i++) used += groupWidths[i];
+    const fc = groups.length - 1, rem = Math.max(0, tw - used), per = Math.floor(rem / fc), extra = rem % fc;
+    line = groups[0];
+    for (let i = 1; i < groups.length; i++) line += ' '.repeat(per + (i - 1 < extra ? 1 : 0)) + groups[i];
+    totalW = used + rem;
   } else {
-    statusLine = renderedGroups.join(' ');
+    line = groups.length === 1 ? groups[0] : groups.join(join);
+    if (groups.length === 1) totalW = groupWidths[0];
   }
-
-  if (terminalWidth && terminalWidth > 0 && getVisibleWidth(statusLine) > terminalWidth) {
-    statusLine = truncateStyledText(statusLine, terminalWidth, { ellipsis: true });
+  let finalW = totalW;
+  if (tw && tw > 0) {
+    const w = totalW >= 0 ? totalW : getVisibleWidth(line);
+    if (w > tw) { line = truncateStyledText(line, tw, { ellipsis: true, knownWidth: w }); finalW = -1; }
+    else finalW = w;
   }
-
-  const gradStops = parseGradientSpec(settings.overrideForegroundColor);
-  if (gradStops) {
-    statusLine = applyLineGradient(statusLine, gradStops, colorLevel);
-  }
-  return statusLine;
+  const stops = parseGradientSpec(settings.overrideForegroundColor);
+  return stops ? applyLineGradient(line, stops, lvl, finalW >= 0 ? finalW : undefined) : line;
 }
 
-function renderNormalLine(
-  lineItems: WidgetItem[],
-  settings: Settings,
-  context: RenderContext,
-  preRenderedWidgets: PreRenderedWidget[],
-): string {
-  const colorLevel = getColorLevelString(settings.colorLevel);
-  const padding = settings.defaultPadding ?? '';
-  const { leading: sideLeading, trailing: sideTrailing } = resolvePaddingSides(
-    padding,
-    settings.defaultPaddingSide,
-  );
+function renderPowerlineLine(items: WidgetItem[], settings: Settings, ctx: RenderContext, pre: PreRenderedWidget[], maxW: number[]): string {
+  const lvl = getColorLevelString(settings.colorLevel), pl = settings.powerline;
+  const themeColors = pl.theme && pl.theme !== 'custom' ? getPowerlineTheme(pl.theme)?.[lvl === 'ansi16' ? 1 : lvl === 'ansi256' ? 2 : 3] : undefined;
+  const seps = pl.separators.length ? pl.separators : ['\uE0B0'];
+  const invBgs = pl.separatorInvertBackground ?? [], sCaps = pl.startCaps ?? [], eCaps = pl.endCaps ?? [];
+  const [sideL, sideT] = padSides(settings.defaultPadding ?? ' ', settings.defaultPaddingSide);
+  const leadW = sideL ? getVisibleWidth(sideL) : 0, trailW = sideT ? getVisibleWidth(sideT) : 0;
 
-  type Element =
-    | { kind: 'widget'; item: WidgetItem; styled: string; fg?: string; bg?: string; bold: boolean; dim: boolean; mergesWithNext: boolean; mergeNoPadding: boolean }
-    | { kind: 'separator'; item?: WidgetItem }
-    | { kind: 'flex' };
+  interface Seg { styled: string; bg?: string; merges: boolean; noPad: boolean; w: number }
+  const groups: Seg[][] = [[]];
+  let cIdx = pl.continueThemeAcrossLines ? (ctx.globalPowerlineThemeIndex ?? 0) : 0, flatIdx = 0;
 
-  const rawElements: Element[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.type === 'flex-separator') { groups.push([]); continue; }
+    if (item.type === 'separator') continue;
+    const p = pre[i];
+    if (!p?.content) continue;
+    const merges = mergesNext(items, pre, i), curG = groups[groups.length - 1], prev = curG[curG.length - 1];
+    const omitL = Boolean(prev?.noPad && prev.merges), omitT = item.merge === 'no-padding' && merges;
+    let padded = `${omitL ? '' : sideL}${p.content}${omitT ? '' : sideT}`;
+    let segW = (p.width ??= getVisibleWidth(p.content)) + (omitL ? 0 : leadW) + (omitT ? 0 : trailW);
+    if (pl.autoAlign && !item.excludeFromAutoAlign) {
+      const target = maxW[flatIdx] ?? 0;
+      if (target > segW) { padded += ' '.repeat(target - segW); segW = target; }
+    }
+    flatIdx++;
+    const fg = item.color && pl.theme === 'custom' ? item.color : (themeColors?.fg[cIdx % themeColors.fg.length] ?? item.color ?? (themeColors ? 'brightWhite' : p.defaultColor));
+    const bg = hasOver(settings.overrideBackgroundColor) ? settings.overrideBackgroundColor :
+      (item.backgroundColor && pl.theme === 'custom' ? item.backgroundColor : (themeColors?.bg[cIdx % themeColors.bg.length] ?? item.backgroundColor));
+    curG.push({ styled: styleContent(padded, p, fg, bg, settings, lvl), bg, merges, noPad: item.merge === 'no-padding', w: segW });
+    if (!merges) cIdx++;
+  }
 
-  for (let i = 0; i < lineItems.length; i++) {
-    const item = lineItems[i];
+  let sepIdx = ctx.globalSeparatorIndex ?? 0, capIdx = ctx.globalPowerlineStartCapIndex ?? (ctx.lineIndex ?? 0);
+  const rendered: string[] = [], widths: number[] = [];
+  for (let g = 0; g < groups.length; g++) {
+    const segs = groups[g];
+    if (segs.length === 0) continue;
+    let out = '', gw = 0;
+    const sc = sCaps.length ? sCaps[capIdx % sCaps.length] : '';
+    if (sc && segs[0].bg) { out += applyColors(sc, bgToFg(segs[0].bg), undefined, false, lvl); gw += getVisibleWidth(sc); }
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (i > 0 && !segs[i - 1].merges) {
+        const prevBg = segs[i - 1].bg, ch = seps[sepIdx % seps.length] ?? '\uE0B0', inv = invBgs[sepIdx % invBgs.length] ?? false;
+        out += applyColors(ch, inv ? bgToFg(s.bg) : bgToFg(prevBg), inv ? prevBg : s.bg, false, lvl);
+        gw += getVisibleWidth(ch); sepIdx++;
+      }
+      out += s.styled; gw += s.w;
+    }
+    const lastBg = segs[segs.length - 1].bg;
+    const ec = eCaps.length ? eCaps[capIdx % eCaps.length] : (seps[sepIdx % seps.length] ?? '\uE0B0');
+    if (ec && lastBg) { out += applyColors(ec, bgToFg(lastBg), undefined, false, lvl); gw += getVisibleWidth(ec); }
+    capIdx++; rendered.push(out); widths.push(gw);
+  }
+  return rendered.length === 0 ? '' : finishLine(rendered, widths, ctx.terminalWidth ?? ctx.data?.terminal_width ?? null, ' ', settings, lvl);
+}
+
+function renderNormalLine(items: WidgetItem[], settings: Settings, ctx: RenderContext, pre: PreRenderedWidget[]): string {
+  const lvl = getColorLevelString(settings.colorLevel);
+  const [sideL, sideT] = padSides(settings.defaultPadding ?? '', settings.defaultPaddingSide);
+  const leadW = sideL ? getVisibleWidth(sideL) : 0, trailW = sideT ? getVisibleWidth(sideT) : 0;
+  const defSep = settings.defaultSeparator;
+  const bgOver = hasOver(settings.overrideBackgroundColor) ? settings.overrideBackgroundColor : undefined;
+  const fgOver = hasOver(settings.overrideForegroundColor)
+    ? (isGradientSpec(settings.overrideForegroundColor) ? undefined : settings.overrideForegroundColor) : null;
+
+  const defSepText = defSep
+    ? (!defSep.startsWith(' ') && !defSep.endsWith(' ') ? ` ${sanitizeTerminalText(defSep)} ` : sanitizeTerminalText(defSep))
+    : ' | ';
+  const defSepW = getVisibleWidth(defSepText);
+  const defSepStyled = !settings.inheritSeparatorColors
+    ? applyColors(defSepText, fgOver !== null ? fgOver : 'brightBlack', bgOver, false, lvl, false)
+    : null;
+
+  const groups: string[] = [''], widths: number[] = [0];
+  let hasWidget = false, groupHasWidget = false;
+  let pendingSep: WidgetItem | undefined | null = null;
+  let prevFg: string | undefined, prevBg: string | undefined, prevBold = false, prevDim = false, prevMerges = false, prevNoPad = false;
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
     if (item.type === 'flex-separator') {
-      rawElements.push({ kind: 'flex' });
+      pendingSep = null; groupHasWidget = false; prevMerges = false; prevNoPad = false;
+      groups.push(''); widths.push(0);
       continue;
     }
     if (item.type === 'separator') {
-      if (!settings.defaultSeparator) {
-        rawElements.push({ kind: 'separator', item });
-      }
+      if (!defSep && groupHasWidget && !prevMerges && pendingSep === null) pendingSep = item;
       continue;
     }
-    const pre = preRenderedWidgets[i];
-    if (!pre?.content) continue;
+    const p = pre[i];
+    if (!p?.content) continue;
 
-    let mergesWithNext = false;
-    if (item.merge) {
-      for (let j = i + 1; j < lineItems.length; j++) {
-        if (lineItems[j].type === 'flex-separator') break;
-        if (lineItems[j].type === 'separator') continue;
-        if (preRenderedWidgets[j]?.content) {
-          mergesWithNext = true;
-          break;
-        }
-        if (!lineItems[j].merge) break;
+    const gi = groups.length - 1;
+    if (groupHasWidget && !prevMerges && (pendingSep !== null || defSep)) {
+      const sepItem = pendingSep ?? undefined;
+      if (defSepStyled !== null && !sepItem?.character && !sepItem?.color && !sepItem?.backgroundColor && !sepItem?.bold && sepItem?.dim !== true) {
+        groups[gi] += defSepStyled; widths[gi] += defSepW;
+      } else {
+        const ch = sepItem?.character;
+        const sepText = ch !== undefined
+          ? (!ch.startsWith(' ') && !ch.endsWith(' ') ? ` ${sanitizeTerminalText(ch)} ` : sanitizeTerminalText(ch))
+          : defSepText;
+        const inh = settings.inheritSeparatorColors;
+        const sfg = fgOver !== null ? fgOver : (sepItem?.color ?? (inh ? prevFg : undefined) ?? 'brightBlack');
+        const sbg = bgOver ?? sepItem?.backgroundColor ?? (inh ? prevBg : undefined);
+        groups[gi] += applyColors(sepText, sfg, sbg, Boolean(sepItem?.bold ?? (inh && prevBold)), lvl, sepItem?.dim === true || Boolean(inh && prevDim));
+        widths[gi] += ch !== undefined ? getVisibleWidth(sepText) : defSepW;
       }
     }
+    pendingSep = null;
+    hasWidget = true;
 
-    const fg = item.color ?? pre.defaultColor;
-    const bg = item.backgroundColor;
-    const styled = styleWidgetContent(pre.content, item, pre.defaultColor, fg, bg, settings, colorLevel);
+    const merges = mergesNext(items, pre, i);
+    const noPad = item.merge === 'no-padding';
+    const omitL = groupHasWidget && prevNoPad && prevMerges;
+    const omitT = noPad && merges;
+    const fg = item.color ?? p.defaultColor;
+    const styled = styleContent(p.content, p, fg, item.backgroundColor, settings, lvl);
+    const padBg = bgOver ?? item.backgroundColor;
+    const ls = omitL || !sideL ? '' : (padBg ? applyColors(sideL, undefined, padBg, false, lvl) : sideL);
+    const ts = omitT || !sideT ? '' : (padBg ? applyColors(sideT, undefined, padBg, false, lvl) : sideT);
+    groups[gi] += ls + styled + ts;
+    widths[gi] += (p.width ??= getVisibleWidth(p.content)) + (omitL ? 0 : leadW) + (omitT ? 0 : trailW);
 
-    rawElements.push({
-      kind: 'widget',
-      item,
-      styled,
-      fg,
-      bg,
-      bold: Boolean(settings.globalBold || item.bold),
-      dim: item.dim === true,
-      mergesWithNext,
-      mergeNoPadding: item.merge === 'no-padding',
-    });
+    groupHasWidget = true;
+    prevFg = fg; prevBg = item.backgroundColor;
+    prevBold = Boolean(settings.globalBold || item.bold); prevDim = item.dim === true;
+    prevMerges = merges; prevNoPad = noPad;
   }
 
-  // Collapse leading, trailing, and consecutive separators, and inject defaultSeparator if configured
-  const normalized: Element[] = [];
-  for (const el of rawElements) {
-    if (el.kind === 'separator') {
-      const prev = normalized[normalized.length - 1];
-      if (!prev || prev.kind !== 'widget' || prev.mergesWithNext) continue;
-      normalized.push(el);
-    } else if (el.kind === 'flex') {
-      if (normalized[normalized.length - 1]?.kind === 'separator') {
-        normalized.pop();
-      }
-      normalized.push(el);
-    } else {
-      const prev = normalized[normalized.length - 1];
-      if (prev?.kind === 'widget' && !prev.mergesWithNext && settings.defaultSeparator) {
-        normalized.push({ kind: 'separator' });
-      }
-      normalized.push(el);
-    }
-  }
-  while (normalized.length > 0 && normalized[normalized.length - 1].kind === 'separator') {
-    normalized.pop();
-  }
-
-  if (!normalized.some((e) => e.kind === 'widget')) return '';
-
-  const parts: (string | null)[] = [];
-  for (let i = 0; i < normalized.length; i++) {
-    const el = normalized[i];
-    if (el.kind === 'flex') {
-      parts.push(null);
-      continue;
-    }
-    if (el.kind === 'separator') {
-      const prevWidget = i > 0 ? normalized[i - 1] : undefined;
-      const inherit = settings.inheritSeparatorColors && prevWidget?.kind === 'widget' ? prevWidget : undefined;
-      const sepChar = sanitizeTerminalText(
-        el.item?.character ?? settings.defaultSeparator ?? ' | ',
-      );
-      const sepText =
-        el.item?.character !== undefined && !el.item.character.startsWith(' ') && !el.item.character.endsWith(' ')
-          ? ` ${sepChar} `
-          : settings.defaultSeparator && !settings.defaultSeparator.startsWith(' ') && !settings.defaultSeparator.endsWith(' ')
-            ? ` ${sepChar} `
-            : sepChar;
-
-      const fg = hasForegroundOverride(settings)
-        ? (isGradientSpec(settings.overrideForegroundColor) ? undefined : settings.overrideForegroundColor)
-        : (el.item?.color ?? inherit?.fg ?? 'brightBlack');
-      const bg = hasBackgroundOverride(settings)
-        ? settings.overrideBackgroundColor
-        : (el.item?.backgroundColor ?? inherit?.bg);
-      const bold = Boolean(el.item?.bold ?? inherit?.bold);
-      const dim = el.item?.dim === true || Boolean(inherit?.dim);
-      parts.push(applyColors(sepText, fg, bg, bold, colorLevel, dim));
-      continue;
-    }
-
-    const prev = i > 0 ? normalized[i - 1] : undefined;
-    const omitLeading = prev?.kind === 'widget' && prev.mergeNoPadding && prev.mergesWithNext;
-    const omitTrailing = el.mergeNoPadding && el.mergesWithNext;
-    const lead = omitLeading ? '' : sideLeading;
-    const trail = omitTrailing ? '' : sideTrailing;
-    const padBg = hasBackgroundOverride(settings) ? settings.overrideBackgroundColor : el.bg;
-    const leadStr = lead ? applyColors(lead, undefined, padBg, false, colorLevel) : '';
-    const trailStr = trail ? applyColors(trail, undefined, padBg, false, colorLevel) : '';
-    parts.push(`${leadStr}${el.styled}${trailStr}`);
-  }
-
-  const terminalWidth = context.terminalWidth ?? context.data?.terminal_width ?? null;
-  const hasFlex = parts.includes(null);
-  let statusLine: string;
-
-  if (hasFlex && terminalWidth && terminalWidth > 0) {
-    const groups: string[][] = [[]];
-    for (const p of parts) {
-      if (p === null) groups.push([]);
-      else groups[groups.length - 1].push(p);
-    }
-    const contentWidths = groups.map((g) => getVisibleWidth(g.join('')));
-    const totalUsed = contentWidths.reduce((a, b) => a + b, 0);
-    const flexCount = groups.length - 1;
-    const remaining = Math.max(0, terminalWidth - totalUsed);
-    const perFlex = Math.floor(remaining / flexCount);
-    const extra = remaining % flexCount;
-    statusLine = groups
-      .map((g, idx) => g.join('') + (idx < flexCount ? ' '.repeat(perFlex + (idx < extra ? 1 : 0)) : ''))
-      .join('');
-  } else if (hasFlex) {
-    statusLine = parts.map((p) => p ?? ' | ').join('');
-  } else {
-    statusLine = parts.join('');
-  }
-
-  if (terminalWidth && terminalWidth > 0 && getVisibleWidth(statusLine) > terminalWidth) {
-    statusLine = truncateStyledText(statusLine, terminalWidth, { ellipsis: true });
-  }
-
-  const gradStops = parseGradientSpec(settings.overrideForegroundColor);
-  if (gradStops) {
-    statusLine = applyLineGradient(statusLine, gradStops, colorLevel);
-  }
-  return statusLine;
+  return hasWidget ? finishLine(groups, widths, ctx.terminalWidth ?? ctx.data?.terminal_width ?? null, ' | ', settings, lvl) : '';
 }
 
-export function renderStatusLine(
-  lineItems: WidgetItem[],
-  settings: Settings,
-  context: RenderContext,
-  preRenderedWidgets: PreRenderedWidget[],
-  preCalculatedMaxWidths: number[] = [],
-): string {
-  if (settings.powerline.enabled) {
-    return renderPowerlineLine(
-      lineItems,
-      settings,
-      context,
-      preRenderedWidgets,
-      preCalculatedMaxWidths,
-    );
+export const renderStatusLine = (
+  items: WidgetItem[], settings: Settings, ctx: RenderContext, pre: PreRenderedWidget[], maxW: number[] = [],
+): string => (settings.powerline.enabled ? renderPowerlineLine(items, settings, ctx, pre, maxW) : renderNormalLine(items, settings, ctx, pre));
+
+function hasVisibleNonSpace(line: string): boolean {
+  const len = line.length;
+  for (let i = 0; i < len; ) {
+    const c = line.charCodeAt(i);
+    if (c === 0x1b) {
+      const n = line.charCodeAt(i + 1);
+      if (n === 0x5b) { i += 2; while (i < len) { const ch = line.charCodeAt(i++); if (ch >= 0x40 && ch <= 0x7e) break; } }
+      else if (n === 0x5d) { i += 2; while (i < len) { const ch = line.charCodeAt(i++); if (ch === 0x07) break; if (ch === 0x1b && i < len && line.charCodeAt(i) === 0x5c) { i++; break; } } }
+      else i += 2;
+    } else if (c > 0x20 && (c < 0x7f || c > 0x9f)) return true;
+    else i++;
   }
-  return renderNormalLine(lineItems, settings, context, preRenderedWidgets);
+  return false;
 }
 
-export function renderAllLines(
-  settings: Settings,
-  context: RenderContext,
-  options: { warningBadge?: string } = {},
-): string[] {
-  const preRenderedLines = preRenderAllWidgets(settings.lines, settings, context);
-  const preCalculatedMaxWidths = calculateMaxWidthsFromPreRendered(preRenderedLines, settings);
-
-  let globalSeparatorIndex = 0;
-  let globalPowerlineThemeIndex = 0;
-  let globalPowerlineStartCapIndex = 0;
-  let badgePrepended = false;
-  const outputLines: string[] = [];
+export function renderAllLines(settings: Settings, context: RenderContext, options: { warningBadge?: string } = {}): string[] {
+  const preLines = preRenderAllWidgets(settings.lines, settings, context);
+  const maxW = calculateMaxWidthsFromPreRendered(preLines, settings);
+  let sepIdx = 0, themeIdx = 0, capIdx = 0, badgeDone = false;
+  const prefix = settings.colorLevel > 0 ? '\x1b[0m' : '';
+  const out: string[] = [];
 
   for (let i = 0; i < settings.lines.length; i++) {
-    const lineItems = settings.lines[i];
-    if (!lineItems || lineItems.length === 0) continue;
-    const pre = preRenderedLines[i] ?? [];
-    const lineContext: RenderContext = {
-      ...context,
-      lineIndex: i,
-      globalSeparatorIndex,
-      globalPowerlineThemeIndex,
-      globalPowerlineStartCapIndex,
-    };
+    const items = settings.lines[i];
+    if (!items || items.length === 0) continue;
+    const pre = preLines[i] ?? [];
+    const lineCtx = settings.powerline.enabled
+      ? { ...context, lineIndex: i, globalSeparatorIndex: sepIdx, globalPowerlineThemeIndex: themeIdx, globalPowerlineStartCapIndex: capIdx }
+      : context;
+    let line = renderStatusLine(items, settings, lineCtx, pre, maxW);
+    if (!hasVisibleNonSpace(line)) continue;
+    if (options.warningBadge && !badgeDone) { line = `${sanitizeTerminalText(options.warningBadge)} | ${line}`; badgeDone = true; }
+    out.push(prefix + line);
 
-    let line = renderStatusLine(lineItems, settings, lineContext, pre, preCalculatedMaxWidths);
-    if (getVisibleText(line).trim().length === 0) continue;
-
-    if (options.warningBadge && !badgePrepended) {
-      line = `${options.warningBadge} | ${line}`;
-      badgePrepended = true;
-    }
-
-    const prefix = settings.colorLevel > 0 ? '\x1b[0m' : '';
-    outputLines.push(prefix + sanitizeTerminalText(line));
-
-    const renderedCount = pre.filter((p) => Boolean(p.content)).length;
-    if (renderedCount > 1) {
-      globalSeparatorIndex += renderedCount - 1;
-    }
     if (settings.powerline.enabled) {
-      globalPowerlineStartCapIndex += 1;
-      if (settings.powerline.continueThemeAcrossLines) {
-        globalPowerlineThemeIndex += renderedCount;
-      }
+      let count = 0;
+      for (let j = 0; j < pre.length; j++) if (pre[j].content) count++;
+      if (count > 1) sepIdx += count - 1;
+      capIdx++;
+      if (settings.powerline.continueThemeAcrossLines) themeIdx += count;
     }
   }
-
-  if (options.warningBadge && !badgePrepended) {
-    outputLines.push(options.warningBadge);
-  }
-
-  return outputLines;
+  if (options.warningBadge && !badgeDone) out.push(options.warningBadge);
+  return out;
 }

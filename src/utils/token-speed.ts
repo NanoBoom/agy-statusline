@@ -1,337 +1,139 @@
-import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { TokenSpeedMetrics } from '../types/RenderContext';
 import type { StatusJSON } from '../types/StatusJSON';
+import { shortHash, writeAtomicJson } from './config';
 import { getLatestPlannerStartMs, getTranscriptTokenSpeeds, resolveTranscriptPath } from './transcript';
 
-const SPEED_CACHE_VERSION = 1;
-const MIN_MEASURE_MS = 200;
-const MIN_STREAM_DECODE_MS = 500;
-const MAX_TURN_MS = 600_000;
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const VER = 1, MIN_MS = 200, MIN_STREAM_MS = 500, MAX_TURN_MS = 600_000, TTL_MS = 86_400_000;
 
 interface SpeedState {
-  version: typeof SPEED_CACHE_VERSION;
-  updatedAt: number;
-  lastInputTokens: number;
-  lastOutputTokens: number;
-  windowStartMs: number | null;
-  firstOutputDeltaMs: number | null;
-  windowBaseInput: number;
-  windowBaseOutput: number;
-  firstDeltaOutput: number;
-  lastInputTps: number | null;
-  lastOutputTps: number | null;
-  lastTotalTps: number | null;
+  version: typeof VER; updatedAt: number; lastInputTokens: number; lastOutputTokens: number;
+  windowStartMs: number | null; firstOutputDeltaMs: number | null;
+  windowBaseInput: number; windowBaseOutput: number; firstDeltaOutput: number;
+  lastInputTps: number | null; lastOutputTps: number | null; lastTotalTps: number | null;
 }
+export interface ResolveTokenSpeedOptions { now?: number; cacheDir?: string; skipDiskCache?: boolean; baseDirs?: string[] }
 
-export interface ResolveTokenSpeedOptions {
-  now?: number;
-  cacheDir?: string;
-  skipDiskCache?: boolean;
-  baseDirs?: string[];
-}
+const memCache = new Map<string, SpeedState>();
+export const clearTokenSpeedCache = (): void => memCache.clear();
+const isFin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const isNFin = (v: unknown): v is number | null => v === null || isFin(v);
+const hasTps = (s: SpeedState) => s.lastInputTps !== null || s.lastOutputTps !== null || s.lastTotalTps !== null;
 
-const memorySpeedCache = new Map<string, SpeedState>();
-
-export function clearTokenSpeedCache(): void {
-  memorySpeedCache.clear();
-}
-
-function finiteNumberOrNull(val: unknown): number | null {
-  return typeof val === 'number' && Number.isFinite(val) ? val : null;
-}
-
-function resolveCacheDir(overrideDir?: string): string {
-  if (overrideDir) return overrideDir;
-  if (process.env.AGY_STATUSLINE_CACHE_DIR) {
-    return path.join(process.env.AGY_STATUSLINE_CACHE_DIR, 'speed-cache');
-  }
-  return path.join(os.homedir(), '.cache', 'agy-statusline', 'speed-cache');
-}
-
-function getCacheFilePath(sessionKey: string, cacheDir: string): string {
-  const hash = createHash('sha256').update(sessionKey).digest('hex').slice(0, 16);
-  return path.join(cacheDir, `speed-${hash}.json`);
-}
-
-function isFiniteNum(val: unknown): val is number {
-  return typeof val === 'number' && Number.isFinite(val);
-}
-
-function isNullableFiniteNum(val: unknown): val is number | null {
-  return val === null || isFiniteNum(val);
-}
-
-function isValidState(raw: unknown, now: number): raw is SpeedState {
+function isValid(raw: unknown, now: number): raw is SpeedState {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const s = raw as Partial<SpeedState>;
-  if (s.version !== SPEED_CACHE_VERSION) return false;
-  if (!isFiniteNum(s.updatedAt)) return false;
-  if (now - s.updatedAt > CACHE_TTL_MS || s.updatedAt > now + 5000) return false;
-  if (!isFiniteNum(s.lastInputTokens) || !isFiniteNum(s.lastOutputTokens)) return false;
-  if (!isFiniteNum(s.windowBaseInput) || !isFiniteNum(s.windowBaseOutput) || !isFiniteNum(s.firstDeltaOutput)) {
-    return false;
-  }
-  if (!isNullableFiniteNum(s.windowStartMs) || !isNullableFiniteNum(s.firstOutputDeltaMs)) return false;
-  if (!isNullableFiniteNum(s.lastInputTps) || !isNullableFiniteNum(s.lastOutputTps) || !isNullableFiniteNum(s.lastTotalTps)) {
-    return false;
-  }
-  return true;
+  return s.version === VER && isFin(s.updatedAt) && now - s.updatedAt <= TTL_MS && s.updatedAt <= now + 5000 &&
+    isFin(s.lastInputTokens) && isFin(s.lastOutputTokens) && isFin(s.windowBaseInput) &&
+    isFin(s.windowBaseOutput) && isFin(s.firstDeltaOutput) && isNFin(s.windowStartMs) &&
+    isNFin(s.firstOutputDeltaMs) && isNFin(s.lastInputTps) && isNFin(s.lastOutputTps) && isNFin(s.lastTotalTps);
 }
 
-function readDiskState(cacheFile: string, now: number): SpeedState | null {
-  try {
-    if (!fs.existsSync(cacheFile)) return null;
-    const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as unknown;
-    return isValidState(raw, now) ? raw : null;
-  } catch {
-    return null;
-  }
+function seed(s: SpeedState, tp: string | null): boolean {
+  const t = getTranscriptTokenSpeeds(tp);
+  if (!t) return false;
+  s.lastInputTps = t.inputTps; s.lastOutputTps = t.outputTps; s.lastTotalTps = t.totalTps;
+  return hasTps(s);
 }
 
-function writeDiskState(cacheFile: string, state: SpeedState): void {
-  const tmp = `${cacheFile}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(state), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, cacheFile);
-  } catch {
-    // Never fail statusline rendering due to cache write issues.
-  } finally {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      // ignore cleanup error
-    }
-  }
-}
-
-function hasAnyTps(state: Pick<SpeedState, 'lastInputTps' | 'lastOutputTps' | 'lastTotalTps'>): boolean {
-  return state.lastInputTps !== null || state.lastOutputTps !== null || state.lastTotalTps !== null;
-}
-
-function seedFromTranscript(state: SpeedState, transcriptPath: string | null | undefined): boolean {
-  if (!transcriptPath) return false;
-  const seeded = getTranscriptTokenSpeeds(transcriptPath);
-  if (!seeded) return false;
-  state.lastInputTps = seeded.inputTps;
-  state.lastOutputTps = seeded.outputTps;
-  state.lastTotalTps = seeded.totalTps;
-  return hasAnyTps(state);
-}
-
-/**
- * Resolves per-session token throughput using a stateful per-turn delta tracker
- * (`agent_state` + `total_input_tokens` / `total_output_tokens`), with
- * `transcript.jsonl` step parsing as cold-start and missed-transition fallback.
- */
-export function resolveTokenSpeed(
-  data: StatusJSON | undefined,
-  options?: ResolveTokenSpeedOptions,
-): TokenSpeedMetrics | null {
+export function resolveTokenSpeed(data: StatusJSON | undefined, opts?: ResolveTokenSpeedOptions): TokenSpeedMetrics | null {
   if (!data) return null;
+  const now = opts?.now ?? Date.now();
+  const st = typeof data.agent_state === 'string' ? data.agent_state : null;
+  const curIn = isFin(data.context_window?.total_input_tokens) ? data.context_window!.total_input_tokens : null;
+  const curOut = isFin(data.context_window?.total_output_tokens) ? data.context_window!.total_output_tokens : null;
+  const key = data.conversation_id || data.session_id || data.transcript_path || null;
+  const tp = resolveTranscriptPath(data, opts?.baseDirs);
 
-  const now = options?.now ?? Date.now();
-  const agentState = typeof data.agent_state === 'string' ? data.agent_state : null;
-  const curIn = finiteNumberOrNull(data.context_window?.total_input_tokens);
-  const curOut = finiteNumberOrNull(data.context_window?.total_output_tokens);
-  const sessionKey = data.conversation_id || data.session_id || data.transcript_path || null;
-  const transcriptPath = resolveTranscriptPath(data, options?.baseDirs);
+  if (!key) { const fb = getTranscriptTokenSpeeds(tp); return fb ? { ...fb, source: 'transcript' } : null; }
 
-  if (!sessionKey) {
-    const fallback = getTranscriptTokenSpeeds(transcriptPath);
-    return fallback ? { ...fallback, source: 'transcript' } : null;
-  }
-
-  const cacheDir = resolveCacheDir(options?.cacheDir);
-  const memKey = `${cacheDir}\0${sessionKey}`;
-  const cacheFile = options?.skipDiskCache ? null : getCacheFilePath(sessionKey, cacheDir);
+  const dir = opts?.cacheDir ?? (process.env.AGY_STATUSLINE_CACHE_DIR
+    ? path.join(process.env.AGY_STATUSLINE_CACHE_DIR, 'speed-cache')
+    : path.join(os.homedir(), '.cache', 'agy-statusline', 'speed-cache'));
+  const memKey = `${dir}\0${key}`;
+  const file = opts?.skipDiskCache ? null : path.join(dir, `speed-${shortHash(key)}.json`);
 
   let state: SpeedState | null = null;
-  const mem = memorySpeedCache.get(memKey);
-  if (mem && isValidState(mem, now)) {
-    state = { ...mem };
-  } else if (cacheFile) {
-    state = readDiskState(cacheFile, now);
-  }
+  const mem = memCache.get(memKey);
+  if (mem && isValid(mem, now)) state = { ...mem };
+  else if (file) { try { const d = JSON.parse(fs.readFileSync(file, 'utf8')); if (isValid(d, now)) state = d; } catch { /* miss */ } }
 
-  const persist = (s: SpeedState): void => {
-    memorySpeedCache.set(memKey, { ...s });
-    if (cacheFile) {
-      writeDiskState(cacheFile, s);
-    }
-  };
+  const save = (s: SpeedState) => { memCache.set(memKey, { ...s }); if (file) { try { writeAtomicJson(file, s, false); } catch { /* ignore */ } } };
 
   if (!state) {
-    const initialIn = curIn ?? 0;
-    const initialOut = curOut ?? 0;
+    const i0 = curIn ?? 0, o0 = curOut ?? 0;
     const fresh: SpeedState = {
-      version: SPEED_CACHE_VERSION,
-      updatedAt: now,
-      lastInputTokens: initialIn,
-      lastOutputTokens: initialOut,
-      windowStartMs: agentState === 'working' ? now : null,
-      firstOutputDeltaMs: null,
-      windowBaseInput: initialIn,
-      windowBaseOutput: initialOut,
-      firstDeltaOutput: initialOut,
-      lastInputTps: null,
-      lastOutputTps: null,
-      lastTotalTps: null,
+      version: VER, updatedAt: now, lastInputTokens: i0, lastOutputTokens: o0,
+      windowStartMs: st === 'working' ? now : null, firstOutputDeltaMs: null,
+      windowBaseInput: i0, windowBaseOutput: o0, firstDeltaOutput: o0,
+      lastInputTps: null, lastOutputTps: null, lastTotalTps: null,
     };
-
-    const seeded = seedFromTranscript(fresh, transcriptPath);
-    persist(fresh);
-    return seeded
-      ? {
-          inputTps: fresh.lastInputTps,
-          outputTps: fresh.lastOutputTps,
-          totalTps: fresh.lastTotalTps,
-          source: 'transcript',
-        }
-      : null;
+    const ok = seed(fresh, tp);
+    save(fresh);
+    return ok ? { inputTps: fresh.lastInputTps, outputTps: fresh.lastOutputTps, totalTps: fresh.lastTotalTps, source: 'transcript' } : null;
   }
 
-  // Handle counter reset (e.g., new session reusing key or reset metrics)
-  if (
-    (curOut !== null && curOut < state.lastOutputTokens) ||
-    (curIn !== null && curIn < state.lastInputTokens)
-  ) {
-    const resetIn = curIn ?? state.lastInputTokens;
-    const resetOut = curOut ?? state.lastOutputTokens;
-    state.lastInputTokens = resetIn;
-    state.lastOutputTokens = resetOut;
-    state.windowBaseInput = resetIn;
-    state.windowBaseOutput = resetOut;
-    state.firstDeltaOutput = resetOut;
-    state.windowStartMs = agentState === 'working' ? now : null;
-    state.firstOutputDeltaMs = null;
+  const reset = (bi: number, bo: number, ws: number | null) => {
+    state!.windowStartMs = ws; state!.firstOutputDeltaMs = null;
+    state!.windowBaseInput = bi; state!.windowBaseOutput = bo; state!.firstDeltaOutput = bo;
+  };
+  if ((curOut !== null && curOut < state.lastOutputTokens) || (curIn !== null && curIn < state.lastInputTokens)) {
+    state.lastInputTokens = curIn ?? state.lastInputTokens;
+    state.lastOutputTokens = curOut ?? state.lastOutputTokens;
+    reset(state.lastInputTokens, state.lastOutputTokens, st === 'working' ? now : null);
   }
-
-  // Discard stale active measurement window
   if (state.windowStartMs !== null && now - state.windowStartMs > MAX_TURN_MS) {
-    state.windowStartMs = null;
-    state.firstOutputDeltaMs = null;
-    state.windowBaseInput = curIn ?? state.lastInputTokens;
-    state.windowBaseOutput = curOut ?? state.lastOutputTokens;
-    state.firstDeltaOutput = state.windowBaseOutput;
+    reset(curIn ?? state.lastInputTokens, curOut ?? state.lastOutputTokens, null);
   }
 
-  const inIncreased = curIn !== null && curIn > state.lastInputTokens;
-  const outIncreased = curOut !== null && curOut > state.lastOutputTokens;
+  const inInc = curIn !== null && curIn > state.lastInputTokens;
+  const outInc = curOut !== null && curOut > state.lastOutputTokens;
   let source: 'live' | 'transcript' = 'live';
 
-  if (inIncreased || outIncreased) {
-    if (agentState === 'working' && state.windowStartMs === null && inIncreased && !outIncreased) {
-      state.windowStartMs = now;
-      state.firstOutputDeltaMs = null;
-      state.windowBaseInput = state.lastInputTokens;
-      state.windowBaseOutput = curOut ?? state.lastOutputTokens;
-      state.firstDeltaOutput = state.windowBaseOutput;
+  if (inInc || outInc) {
+    if (st === 'working' && state.windowStartMs === null && inInc && !outInc) {
+      reset(state.lastInputTokens, curOut ?? state.lastOutputTokens, now);
       state.lastInputTokens = curIn;
       if (curOut !== null) state.lastOutputTokens = curOut;
     } else {
-      let effectiveStartMs = state.windowStartMs;
-      if (effectiveStartMs === null) {
-        const plannerStartMs = getLatestPlannerStartMs(transcriptPath);
-        if (
-          plannerStartMs !== null &&
-          plannerStartMs >= state.updatedAt - 1000 &&
-          now - plannerStartMs >= MIN_MEASURE_MS &&
-          now - plannerStartMs <= MAX_TURN_MS
-        ) {
-          effectiveStartMs = plannerStartMs;
+      let eff = state.windowStartMs;
+      if (eff === null) {
+        const ps = getLatestPlannerStartMs(tp);
+        if (ps !== null && ps >= state.updatedAt - 1000 && now - ps >= MIN_MS && now - ps <= MAX_TURN_MS) eff = ps;
+      }
+      if (eff !== null) {
+        const dt = now - eff;
+        if (outInc && curOut !== null) {
+          const sdt = state.firstOutputDeltaMs !== null ? now - state.firstOutputDeltaMs : -1;
+          if (sdt >= MIN_STREAM_MS && sdt <= MAX_TURN_MS && curOut > state.firstDeltaOutput) {
+            state.lastOutputTps = (curOut - state.firstDeltaOutput) / (sdt / 1000);
+          } else if (dt >= MIN_MS && dt <= MAX_TURN_MS && curOut > state.windowBaseOutput) {
+            state.lastOutputTps = (curOut - state.windowBaseOutput) / (dt / 1000);
+          }
+          if (state.firstOutputDeltaMs === null && st === 'working') { state.firstOutputDeltaMs = now; state.firstDeltaOutput = curOut; }
+        }
+        if (dt >= MIN_MS && dt <= MAX_TURN_MS) {
+          const dIn = curIn !== null ? Math.max(0, curIn - state.windowBaseInput) : 0;
+          const dOut = curOut !== null ? Math.max(0, curOut - state.windowBaseOutput) : 0;
+          if (dIn > 0) state.lastInputTps = dIn / (dt / 1000);
+          if (dIn + dOut > 0) state.lastTotalTps = (dIn + dOut) / (dt / 1000);
         }
       }
-
-      if (effectiveStartMs !== null) {
-        const totalElapsedMs = now - effectiveStartMs;
-
-        if (outIncreased && curOut !== null) {
-          if (
-            state.firstOutputDeltaMs !== null &&
-            curOut > state.firstDeltaOutput &&
-            now - state.firstOutputDeltaMs >= MIN_STREAM_DECODE_MS &&
-            now - state.firstOutputDeltaMs <= MAX_TURN_MS
-          ) {
-            state.lastOutputTps =
-              (curOut - state.firstDeltaOutput) / ((now - state.firstOutputDeltaMs) / 1000);
-          } else if (
-            totalElapsedMs >= MIN_MEASURE_MS &&
-            totalElapsedMs <= MAX_TURN_MS &&
-            curOut > state.windowBaseOutput
-          ) {
-            state.lastOutputTps =
-              (curOut - state.windowBaseOutput) / (totalElapsedMs / 1000);
-          }
-
-          if (state.firstOutputDeltaMs === null && agentState === 'working') {
-            state.firstOutputDeltaMs = now;
-            state.firstDeltaOutput = curOut;
-          }
-        }
-
-        if (totalElapsedMs >= MIN_MEASURE_MS && totalElapsedMs <= MAX_TURN_MS) {
-          const deltaIn = curIn !== null ? Math.max(0, curIn - state.windowBaseInput) : 0;
-          const deltaOut = curOut !== null ? Math.max(0, curOut - state.windowBaseOutput) : 0;
-          if (deltaIn > 0) {
-            state.lastInputTps = deltaIn / (totalElapsedMs / 1000);
-          }
-          if (deltaIn + deltaOut > 0) {
-            state.lastTotalTps = (deltaIn + deltaOut) / (totalElapsedMs / 1000);
-          }
-        }
-      }
-
       if (curIn !== null) state.lastInputTokens = curIn;
       if (curOut !== null) state.lastOutputTokens = curOut;
-
-      if (agentState === 'working') {
-        if (state.windowStartMs === null) {
-          state.windowStartMs = effectiveStartMs ?? now;
-        }
-      } else {
-        state.windowStartMs = null;
-        state.firstOutputDeltaMs = null;
-        state.windowBaseInput = state.lastInputTokens;
-        state.windowBaseOutput = state.lastOutputTokens;
-        state.firstDeltaOutput = state.lastOutputTokens;
-      }
+      if (st === 'working') { if (state.windowStartMs === null) state.windowStartMs = eff ?? now; }
+      else reset(state.lastInputTokens, state.lastOutputTokens, null);
     }
-  } else {
-    if (agentState === 'working' && state.windowStartMs === null) {
-      state.windowStartMs = now;
-      state.firstOutputDeltaMs = null;
-      state.windowBaseInput = curIn ?? state.lastInputTokens;
-      state.windowBaseOutput = curOut ?? state.lastOutputTokens;
-      state.firstDeltaOutput = state.windowBaseOutput;
-    } else if (agentState !== 'working') {
-      state.windowStartMs = null;
-      state.firstOutputDeltaMs = null;
-      state.windowBaseInput = curIn ?? state.lastInputTokens;
-      state.windowBaseOutput = curOut ?? state.lastOutputTokens;
-      state.firstDeltaOutput = state.windowBaseOutput;
-    }
+  } else if (st === 'working' && state.windowStartMs === null) {
+    reset(curIn ?? state.lastInputTokens, curOut ?? state.lastOutputTokens, now);
+  } else if (st !== 'working') {
+    reset(curIn ?? state.lastInputTokens, curOut ?? state.lastOutputTokens, null);
   }
 
-  if (!hasAnyTps(state) && transcriptPath) {
-    if (seedFromTranscript(state, transcriptPath)) {
-      source = 'transcript';
-    }
-  }
-
+  if (!hasTps(state) && tp && seed(state, tp)) source = 'transcript';
   state.updatedAt = now;
-  persist(state);
-
-  if (!hasAnyTps(state)) return null;
-
-  return {
-    inputTps: state.lastInputTps,
-    outputTps: state.lastOutputTps,
-    totalTps: state.lastTotalTps,
-    source,
-  };
+  save(state);
+  return hasTps(state) ? { inputTps: state.lastInputTps, outputTps: state.lastOutputTps, totalTps: state.lastTotalTps, source } : null;
 }

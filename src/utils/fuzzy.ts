@@ -1,83 +1,64 @@
 export interface FuzzySearchRecord<T> {
   item: T;
-  name: string;
-  type: string;
-  description: string;
+  nameLower: string;
+  typeLower: string;
   searchText: string;
   sortText: string;
-  secondarySortText: string;
+  nameMask?: number;
+  typeMask?: number;
+  searchMask?: number;
 }
 
-function scoreMatch(target: string, query: string): number {
-  if (!query) return 1;
-  const lowerTarget = target.toLowerCase();
-  const lowerQuery = query.toLowerCase().trim();
-  if (!lowerQuery) return 1;
+export function letterMask(s: string): number {
+  let mask = 0;
+  for (let i = 0; i < s.length; i++) {
+    const d = s.charCodeAt(i) - 97;
+    if ((d >>> 0) < 26) mask |= 1 << d;
+  }
+  return mask;
+}
 
-  if (lowerTarget === lowerQuery) return 1000;
-  if (lowerTarget.startsWith(lowerQuery)) return 500;
-  const subIdx = lowerTarget.indexOf(lowerQuery);
+function scoreMatch(target: string, q: string): number {
+  if (target === q) return 1000;
+  if (target.startsWith(q)) return 500;
+  const subIdx = target.indexOf(q);
   if (subIdx >= 0) return 300 - subIdx;
 
-  // Subsequence fuzzy match
-  let qi = 0;
-  let consecutive = 0;
-  let score = 0;
-  for (let ti = 0; ti < lowerTarget.length && qi < lowerQuery.length; ti++) {
-    if (lowerTarget[ti] === lowerQuery[qi]) {
+  let qi = 0, consecutive = 0, score = 0;
+  const tLen = target.length, qLen = q.length;
+  let ti = target.indexOf(q[0]);
+  if (ti === -1) return -1;
+  for (; ti < tLen && qi < qLen; ti++) {
+    if (target.charCodeAt(ti) === q.charCodeAt(qi)) {
       consecutive++;
       score += 10 + consecutive * 5;
       qi++;
-    } else {
-      consecutive = 0;
-    }
+    } else consecutive = 0;
   }
-  return qi === lowerQuery.length ? score : -1;
+  return qi === qLen ? score : -1;
 }
 
-export function filterFuzzySearchRecords<T>(
-  records: FuzzySearchRecord<T>[],
-  query: string,
-): T[] {
-  const trimmed = query.trim();
-  if (!trimmed) {
-    return records.map((r) => r.item);
-  }
-
-  return records
-    .map((r) => {
-      const nameScore = scoreMatch(r.name, trimmed);
-      const typeScore = scoreMatch(r.type, trimmed);
-      const textScore = scoreMatch(r.searchText, trimmed);
-      const best = Math.max(nameScore * 2, typeScore * 1.5, textScore);
-      return { record: r, score: best };
-    })
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return a.record.sortText.localeCompare(b.record.sortText);
-    })
-    .map((entry) => entry.record.item);
-}
-
-export function getMatchSegments(
-  text: string,
-  query: string,
-): { text: string; matched: boolean }[] {
+export function filterFuzzySearchRecords<T>(records: FuzzySearchRecord<T>[], query: string): T[] {
   const q = query.trim().toLowerCase();
-  if (!q) return [{ text, matched: false }];
+  if (!q) return records.map((r) => r.item);
+  const qMask = letterMask(q);
 
-  const lower = text.toLowerCase();
-  const idx = lower.indexOf(q);
-  if (idx >= 0) {
-    const out: { text: string; matched: boolean }[] = [];
-    if (idx > 0) out.push({ text: text.slice(0, idx), matched: false });
-    out.push({ text: text.slice(idx, idx + q.length), matched: true });
-    if (idx + q.length < text.length) {
-      out.push({ text: text.slice(idx + q.length), matched: false });
+  const matched: { item: T; sortText: string; score: number }[] = [];
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    const sm = r.searchMask ?? (r.searchMask = letterMask(r.searchText));
+    if ((sm & qMask) !== qMask) continue;
+    const nm = r.nameMask ?? (r.nameMask = letterMask(r.nameLower));
+    const tm = r.typeMask ?? (r.typeMask = letterMask(r.typeLower));
+    const ns = (nm & qMask) === qMask ? scoreMatch(r.nameLower, q) * 2 : -2;
+    const ts = (tm & qMask) === qMask ? scoreMatch(r.typeLower, q) * 1.5 : -1.5;
+    let best = ns > ts ? ns : ts;
+    if (best < 1000) {
+      const ss = scoreMatch(r.searchText, q);
+      if (ss > best) best = ss;
     }
-    return out;
+    if (best > 0) matched.push({ item: r.item, sortText: r.sortText, score: best });
   }
-
-  return [{ text, matched: false }];
+  matched.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.sortText < b.sortText ? -1 : a.sortText > b.sortText ? 1 : 0));
+  return matched.map((m) => m.item);
 }

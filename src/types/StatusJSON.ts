@@ -1,124 +1,164 @@
-import { z } from 'zod';
-
-const CoercedNumberSchema = z.preprocess((value) => {
-  if (typeof value !== 'string') return value;
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return value;
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) ? parsed : value;
-}, z.number().finite());
-
-function tolerant<T extends z.ZodType>(schema: T) {
-  return schema.nullable().optional().catch(undefined);
+export interface QuotaBucket {
+  remaining_fraction?: number | null; remaining_amount?: number | null;
+  reset_time?: string | null; reset_in_seconds?: number | null; disabled?: boolean | null;
+  [key: string]: unknown;
+}
+export interface SubagentInfo { name?: string | null; role?: string | null; status?: string | null; [key: string]: unknown }
+export interface CurrentUsage {
+  input_tokens?: number | null; output_tokens?: number | null;
+  cache_creation_input_tokens?: number | null; cache_read_input_tokens?: number | null;
+  [key: string]: unknown;
+}
+export interface ContextWindow {
+  total_input_tokens?: number | null; total_output_tokens?: number | null;
+  context_window_size?: number | null; used_percentage?: number | null;
+  remaining_percentage?: number | null; current_usage?: CurrentUsage | null;
+  [key: string]: unknown;
+}
+export type ModelInfo = string | { id?: string | null; display_name?: string | null; effort?: string | null; [key: string]: unknown };
+export interface CostInfo {
+  total_usd?: number | null; total_cost_usd?: number | null; subagent_usd?: number | null;
+  estimated?: boolean | null; total_duration_ms?: number | null; total_api_duration_ms?: number | null;
+  [key: string]: unknown;
+}
+export interface StatusJSON {
+  cwd?: string | null; session_id?: string | null; conversation_id?: string | null;
+  conversation_title?: string | null; transcript_path?: string | null; model?: ModelInfo | null;
+  workspace?: { current_dir?: string | null; project_dir?: string | null; [key: string]: unknown } | null;
+  version?: string | null; context_window?: ContextWindow | null; exceeds_200k_tokens?: boolean | null;
+  agent?: { name?: string | null; [key: string]: unknown } | null; product?: string | null;
+  quota?: Record<string, QuotaBucket | null | undefined> | null; agent_state?: string | null;
+  vcs?: { type?: string | null; branch?: string | null; dirty?: boolean | null; [key: string]: unknown } | null;
+  cycle_mode?: string | null; sandbox?: { enabled?: boolean | null; [key: string]: unknown } | null;
+  subagents?: SubagentInfo[] | null; artifact_count?: number | null; plan_tier?: string | null;
+  email?: string | null; pending_input_count?: number | null; tool_confirmation_pending?: boolean | null;
+  task_count?: number | null; terminal_width?: number | null;
+  vim?: { mode?: string | null; [key: string]: unknown } | null; cost?: CostInfo | null;
+  [key: string]: unknown;
 }
 
-export const QuotaBucketSchema = z.looseObject({
-  remaining_fraction: tolerant(CoercedNumberSchema),
-  remaining_amount: tolerant(CoercedNumberSchema),
-  reset_time: tolerant(z.string()),
-  reset_in_seconds: tolerant(CoercedNumberSchema),
-  disabled: tolerant(z.boolean()),
-});
+const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+const tStr = (v: unknown): string | null | undefined => (v === null || typeof v === 'string' ? v : undefined);
+const tBool = (v: unknown): boolean | null | undefined => (v === null || typeof v === 'boolean' ? v : undefined);
 
-export type QuotaBucket = z.infer<typeof QuotaBucketSchema>;
+function tNum(v: unknown): number | null | undefined {
+  if (v === null) return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return undefined;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
 
-export const SubagentInfoSchema = z.looseObject({
-  name: tolerant(z.string()),
-  role: tolerant(z.string()),
-  status: tolerant(z.string()),
-});
+function normQuota(q: unknown): Record<string, QuotaBucket | null | undefined> | null | undefined {
+  if (q === null) return null;
+  if (!isObj(q)) return undefined;
+  const out: Record<string, QuotaBucket | null | undefined> = {};
+  for (const k in q) {
+    const b = q[k];
+    if (b === null || b === undefined) { out[k] = b; continue; }
+    if (!isObj(b)) { out[k] = undefined; continue; }
+    const nb: QuotaBucket = {};
+    for (const bk in b) {
+      const bv = b[bk];
+      nb[bk] = bk === 'remaining_fraction' || bk === 'remaining_amount' || bk === 'reset_in_seconds' ? tNum(bv) :
+        bk === 'reset_time' ? tStr(bv) : bk === 'disabled' ? tBool(bv) : bv;
+    }
+    out[k] = nb;
+  }
+  return out;
+}
 
-export type SubagentInfo = z.infer<typeof SubagentInfoSchema>;
+function normCw(cw: unknown): ContextWindow | null | undefined {
+  if (cw === null) return null;
+  if (!isObj(cw)) return undefined;
+  const out: ContextWindow = {};
+  for (const k in cw) {
+    const v = cw[k];
+    if (k === 'current_usage') {
+      if (v === null) out.current_usage = null;
+      else if (isObj(v)) {
+        const cu: CurrentUsage = {};
+        for (const ck in v) cu[ck] = ck === 'input_tokens' || ck === 'output_tokens' || ck === 'cache_creation_input_tokens' || ck === 'cache_read_input_tokens' ? tNum(v[ck]) : v[ck];
+        out.current_usage = cu;
+      } else out.current_usage = undefined;
+    } else if (k === 'total_input_tokens' || k === 'total_output_tokens' || k === 'context_window_size' || k === 'used_percentage' || k === 'remaining_percentage') {
+      out[k] = tNum(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 
-export const CurrentUsageSchema = z.looseObject({
-  input_tokens: tolerant(CoercedNumberSchema),
-  output_tokens: tolerant(CoercedNumberSchema),
-  cache_creation_input_tokens: tolerant(CoercedNumberSchema),
-  cache_read_input_tokens: tolerant(CoercedNumberSchema),
-});
+function parseStatusJSON(raw: unknown): StatusJSON | null {
+  if (!isObj(raw)) return null;
+  const out: StatusJSON = {};
+  for (const k in raw) {
+    const v = raw[k];
+    switch (k) {
+      case 'cwd': case 'session_id': case 'conversation_id': case 'conversation_title':
+      case 'transcript_path': case 'version': case 'product': case 'agent_state':
+      case 'cycle_mode': case 'plan_tier': case 'email':
+        out[k] = tStr(v); break;
+      case 'artifact_count': case 'pending_input_count': case 'task_count': case 'terminal_width':
+        out[k] = tNum(v); break;
+      case 'exceeds_200k_tokens': case 'tool_confirmation_pending':
+        out[k] = tBool(v); break;
+      case 'model':
+        out.model = v === null || typeof v === 'string' ? v : isObj(v) ? { ...v, id: tStr(v.id), display_name: tStr(v.display_name), effort: tStr(v.effort) } : undefined; break;
+      case 'workspace':
+        out.workspace = v === null ? null : isObj(v) ? { ...v, current_dir: tStr(v.current_dir), project_dir: tStr(v.project_dir) } : undefined; break;
+      case 'context_window':
+        out.context_window = normCw(v); break;
+      case 'agent':
+        out.agent = v === null ? null : isObj(v) ? { ...v, name: tStr(v.name) } : undefined; break;
+      case 'quota':
+        out.quota = normQuota(v); break;
+      case 'vcs':
+        out.vcs = v === null ? null : isObj(v) ? { ...v, type: tStr(v.type), branch: tStr(v.branch), dirty: tBool(v.dirty) } : undefined; break;
+      case 'sandbox':
+        out.sandbox = v === null ? null : isObj(v) ? { ...v, enabled: tBool(v.enabled) } : undefined; break;
+      case 'vim':
+        out.vim = v === null ? null : isObj(v) ? { ...v, mode: tStr(v.mode) } : undefined; break;
+      case 'subagents':
+        if (v === null) out.subagents = null;
+        else if (Array.isArray(v)) {
+          const list: SubagentInfo[] = new Array(v.length);
+          let ok = true;
+          for (let i = 0; i < v.length; i++) {
+            const el = v[i];
+            if (!isObj(el)) { ok = false; break; }
+            list[i] = { ...el, name: tStr(el.name), role: tStr(el.role), status: tStr(el.status) };
+          }
+          out.subagents = ok ? list : undefined;
+        } else out.subagents = undefined;
+        break;
+      case 'cost':
+        out.cost = v === null ? null : isObj(v) ? {
+          ...v, total_usd: tNum(v.total_usd), total_cost_usd: tNum(v.total_cost_usd),
+          subagent_usd: tNum(v.subagent_usd), estimated: tBool(v.estimated),
+          total_duration_ms: tNum(v.total_duration_ms), total_api_duration_ms: tNum(v.total_api_duration_ms),
+        } : undefined;
+        break;
+      default:
+        out[k] = v;
+    }
+  }
+  return out;
+}
 
-export const ContextWindowSchema = z.looseObject({
-  total_input_tokens: tolerant(CoercedNumberSchema),
-  total_output_tokens: tolerant(CoercedNumberSchema),
-  context_window_size: tolerant(CoercedNumberSchema),
-  used_percentage: tolerant(CoercedNumberSchema),
-  remaining_percentage: tolerant(CoercedNumberSchema),
-  current_usage: tolerant(CurrentUsageSchema),
-});
-
-export const ModelInfoSchema = z.union([
-  z.string(),
-  z.looseObject({
-    id: tolerant(z.string()),
-    display_name: tolerant(z.string()),
-    effort: tolerant(z.string()),
-  }),
-]);
-
-export const CostInfoSchema = z.looseObject({
-  total_usd: tolerant(CoercedNumberSchema),
-  total_cost_usd: tolerant(CoercedNumberSchema),
-  subagent_usd: tolerant(CoercedNumberSchema),
-  estimated: tolerant(z.boolean()),
-  total_duration_ms: tolerant(CoercedNumberSchema),
-  total_api_duration_ms: tolerant(CoercedNumberSchema),
-});
-
-/**
- * Official Antigravity CLI statusLine JSON payload schema (all 27 top-level fields).
- * Uses looseObject + tolerant wrappers so unknown or future fields never break rendering.
- */
-export const StatusJSONSchema = z.looseObject({
-  cwd: tolerant(z.string()),
-  session_id: tolerant(z.string()),
-  conversation_id: tolerant(z.string()),
-  conversation_title: tolerant(z.string()),
-  transcript_path: tolerant(z.string()),
-  model: tolerant(ModelInfoSchema),
-  workspace: tolerant(
-    z.looseObject({
-      current_dir: tolerant(z.string()),
-      project_dir: tolerant(z.string()),
-    }),
-  ),
-  version: tolerant(z.string()),
-  context_window: tolerant(ContextWindowSchema),
-  exceeds_200k_tokens: tolerant(z.boolean()),
-  agent: tolerant(
-    z.looseObject({
-      name: tolerant(z.string()),
-    }),
-  ),
-  product: tolerant(z.string()),
-  quota: tolerant(z.record(z.string(), QuotaBucketSchema.nullable().optional())),
-  agent_state: tolerant(z.string()),
-  vcs: tolerant(
-    z.looseObject({
-      type: tolerant(z.string()),
-      branch: tolerant(z.string()),
-      dirty: tolerant(z.boolean()),
-    }),
-  ),
-  cycle_mode: tolerant(z.string()),
-  sandbox: tolerant(
-    z.looseObject({
-      enabled: tolerant(z.boolean()),
-    }),
-  ),
-  subagents: tolerant(z.array(SubagentInfoSchema)),
-  artifact_count: tolerant(CoercedNumberSchema),
-  plan_tier: tolerant(z.string()),
-  email: tolerant(z.string()),
-  pending_input_count: tolerant(CoercedNumberSchema),
-  tool_confirmation_pending: tolerant(z.boolean()),
-  task_count: tolerant(CoercedNumberSchema),
-  terminal_width: tolerant(CoercedNumberSchema),
-  vim: tolerant(
-    z.looseObject({
-      mode: tolerant(z.string()),
-    }),
-  ),
-  cost: tolerant(CostInfoSchema),
-});
-
-export type StatusJSON = z.infer<typeof StatusJSONSchema>;
+export const StatusJSONSchema = {
+  parse(raw: unknown): StatusJSON {
+    const parsed = parseStatusJSON(raw);
+    if (!parsed) throw new Error('Expected JSON object for StatusJSON.');
+    return parsed;
+  },
+  safeParse(raw: unknown): { success: true; data: StatusJSON } | { success: false; error: Error } {
+    const data = parseStatusJSON(raw);
+    return data ? { success: true, data } : { success: false, error: new Error('Expected JSON object for StatusJSON.') };
+  },
+};

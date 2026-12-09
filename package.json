@@ -35,12 +35,8 @@
     "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "dependencies": {
-    "chalk": "^5.4.1",
     "ink": "^6.2.0",
-    "ink-select-input": "^6.2.0",
-    "react": "^19.1.0",
-    "string-width": "^7.2.0",
-    "zod": "^4.0.17"
+    "react": "^19.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

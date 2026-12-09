@@ -11,218 +11,78 @@ export interface PowerlineTheme {
   3?: PowerlineThemeLevel;
 }
 
+const a = (s: string) => s.split(' ').map((n) => `ansi256:${n}`);
+const h = (s: string) => s.split(' ').map((x) => `hex:${x}`);
+const t = (
+  name: string,
+  description: string,
+  fg1: string,
+  bg1: string,
+  fg2: string,
+  bg2: string,
+  fg3: string,
+  bg3: string,
+): PowerlineTheme => ({
+  name,
+  description,
+  1: { fg: fg1.split(' '), bg: bg1.split(' ') },
+  2: { fg: a(fg2), bg: a(bg2) },
+  3: { fg: h(fg3), bg: h(bg3) },
+});
+
 // Built-in Powerline themes from ccstatusline v2.2.34 (MIT) plus agy-statusline native palettes
 export const POWERLINE_THEMES: Record<string, PowerlineTheme> = {
-  custom: {
-    name: 'Custom',
-    description: 'Uses individual widget colors',
-  },
-  nord: {
-    name: 'Nord',
-    description: 'Arctic, north-bluish color palette',
-    1: {
-      fg: ['black', 'brightWhite', 'brightWhite', 'black', 'black'],
-      bg: ['bgBrightCyan', 'bgBrightBlack', 'bgBlue', 'bgBrightYellow', 'bgBrightGreen'],
-    },
-    2: {
-      fg: ['ansi256:16', 'ansi256:254', 'ansi256:231', 'ansi256:231', 'ansi256:16'],
-      bg: ['ansi256:73', 'ansi256:239', 'ansi256:25', 'ansi256:96', 'ansi256:152'],
-    },
-    3: {
-      fg: ['hex:2E3440', 'hex:D8DEE9', 'hex:FDF6E3', 'hex:2E3440', 'hex:2E3440'],
-      bg: ['hex:88C0D0', 'hex:4C566A', 'hex:5E81AC', 'hex:B48EAD', 'hex:A3BE8C'],
-    },
-  },
-  'nord-aurora': {
-    name: 'Nord Aurora',
-    description: 'Vibrant northern lights inspired palette',
-    1: {
-      fg: ['brightWhite', 'black', 'black', 'black', 'black'],
-      bg: ['bgRed', 'bgBrightYellow', 'bgBrightBlue', 'bgGreen', 'bgBrightMagenta'],
-    },
-    2: {
-      fg: ['ansi256:231', 'ansi256:16', 'ansi256:231', 'ansi256:16', 'ansi256:16'],
-      bg: ['ansi256:131', 'ansi256:220', 'ansi256:68', 'ansi256:108', 'ansi256:176'],
-    },
-    3: {
-      fg: ['hex:ECEFF4', 'hex:2E3440', 'hex:FDF6E3', 'hex:2E3440', 'hex:2E3440'],
-      bg: ['hex:BF616A', 'hex:EBCB8B', 'hex:5E81AC', 'hex:A3BE8C', 'hex:B48EAD'],
-    },
-  },
-  monokai: {
-    name: 'Monokai',
-    description: 'Vibrant dark editor theme',
-    1: {
-      fg: ['black', 'brightWhite', 'black', 'white', 'black'],
-      bg: ['bgBrightGreen', 'bgBrightBlack', 'bgBrightYellow', 'bgMagenta', 'bgBrightCyan'],
-    },
-    2: {
-      fg: ['ansi256:235', 'ansi256:255', 'ansi256:235', 'ansi256:16', 'ansi256:235'],
-      bg: ['ansi256:148', 'ansi256:238', 'ansi256:186', 'ansi256:141', 'ansi256:81'],
-    },
-    3: {
-      fg: ['hex:272822', 'hex:F8F8F2', 'hex:272822', 'hex:272822', 'hex:272822'],
-      bg: ['hex:A6E22E', 'hex:49483E', 'hex:E6DB74', 'hex:AE81FF', 'hex:66D9EF'],
-    },
-  },
-  solarized: {
-    name: 'Solarized',
-    description: 'Precision colors for machines and people',
-    1: {
-      fg: ['brightWhite', 'black', 'brightWhite', 'black', 'black'],
-      bg: ['bgBlue', 'bgBrightYellow', 'bgBrightBlack', 'bgCyan', 'bgBrightWhite'],
-    },
-    2: {
-      fg: ['ansi256:231', 'ansi256:234', 'ansi256:254', 'ansi256:16', 'ansi256:234'],
-      bg: ['ansi256:33', 'ansi256:136', 'ansi256:240', 'ansi256:37', 'ansi256:254'],
-    },
-    3: {
-      fg: ['hex:073642', 'hex:073642', 'hex:FDF6E3', 'hex:073642', 'hex:073642'],
-      bg: ['hex:268BD2', 'hex:B58900', 'hex:586E75', 'hex:2AA198', 'hex:EEE8D5'],
-    },
-  },
-  minimal: {
-    name: 'Minimal',
-    description: 'Clean grayscale contrast',
-    1: {
-      fg: ['brightWhite', 'black', 'white', 'black', 'black'],
-      bg: ['bgBrightBlack', 'bgBrightWhite', 'bgBlack', 'bgWhite', 'bgBrightWhite'],
-    },
-    2: {
-      fg: ['ansi256:255', 'ansi256:232', 'ansi256:255', 'ansi256:232', 'ansi256:252'],
-      bg: ['ansi256:240', 'ansi256:251', 'ansi256:233', 'ansi256:248', 'ansi256:236'],
-    },
-    3: {
-      fg: ['hex:FFFFFF', 'hex:1C1C1C', 'hex:FFFFFF', 'hex:1C1C1C', 'hex:E4E4E4'],
-      bg: ['hex:585858', 'hex:D0D0D0', 'hex:1A1A1A', 'hex:A8A8A8', 'hex:303030'],
-    },
-  },
-  dracula: {
-    name: 'Dracula',
-    description: 'Dark vampire theme with purple and pink accents',
-    1: {
-      fg: ['brightWhite', 'black', 'brightWhite', 'black', 'white'],
-      bg: ['bgMagenta', 'bgBrightWhite', 'bgRed', 'bgBrightCyan', 'bgBrightBlack'],
-    },
-    2: {
-      fg: ['ansi256:235', 'ansi256:235', 'ansi256:235', 'ansi256:235', 'ansi256:231'],
-      bg: ['ansi256:141', 'ansi256:253', 'ansi256:204', 'ansi256:117', 'ansi256:236'],
-    },
-    3: {
-      fg: ['hex:282A36', 'hex:282A36', 'hex:282A36', 'hex:282A36', 'hex:F8F8F2'],
-      bg: ['hex:BD93F9', 'hex:F8F8F2', 'hex:FF5555', 'hex:8BE9FD', 'hex:44475A'],
-    },
-  },
-  catppuccin: {
-    name: 'Catppuccin',
-    description: 'Soothing pastel theme',
-    1: {
-      fg: ['black', 'brightWhite', 'black', 'brightWhite', 'black'],
-      bg: ['bgBrightMagenta', 'bgBrightBlack', 'bgBrightGreen', 'bgBlue', 'bgBrightYellow'],
-    },
-    2: {
-      fg: ['ansi256:235', 'ansi256:255', 'ansi256:235', 'ansi256:235', 'ansi256:235'],
-      bg: ['ansi256:176', 'ansi256:238', 'ansi256:150', 'ansi256:210', 'ansi256:111'],
-    },
-    3: {
-      fg: ['hex:1E1E2E', 'hex:CDD6F4', 'hex:1E1E2E', 'hex:1E1E2E', 'hex:CDD6F4'],
-      bg: ['hex:CBA6F7', 'hex:45475A', 'hex:A6E3A1', 'hex:F38BA8', 'hex:585B70'],
-    },
-  },
-  gruvbox: {
-    name: 'Gruvbox',
-    description: 'Retro groove warm colors',
-    1: {
-      fg: ['brightWhite', 'black', 'black', 'brightWhite', 'black'],
-      bg: ['bgRed', 'bgBrightYellow', 'bgBrightWhite', 'bgBlue', 'bgBrightGreen'],
-    },
-    2: {
-      fg: ['ansi256:16', 'ansi256:235', 'ansi256:235', 'ansi256:16', 'ansi256:235'],
-      bg: ['ansi256:167', 'ansi256:214', 'ansi256:246', 'ansi256:109', 'ansi256:142'],
-    },
-    3: {
-      fg: ['hex:EBDBB2', 'hex:282828', 'hex:282828', 'hex:FDF6E3', 'hex:282828'],
-      bg: ['hex:CC241D', 'hex:FABD2F', 'hex:A89984', 'hex:458588', 'hex:98971A'],
-    },
-  },
-  onedark: {
-    name: 'One Dark',
-    description: 'Atom One Dark inspired palette',
-    1: {
-      fg: ['black', 'brightWhite', 'black', 'brightWhite', 'black'],
-      bg: ['bgBrightBlue', 'bgBrightBlack', 'bgBrightGreen', 'bgRed', 'bgBrightYellow'],
-    },
-    2: {
-      fg: ['ansi256:235', 'ansi256:251', 'ansi256:235', 'ansi256:16', 'ansi256:235'],
-      bg: ['ansi256:75', 'ansi256:237', 'ansi256:114', 'ansi256:204', 'ansi256:180'],
-    },
-    3: {
-      fg: ['hex:282C34', 'hex:ABB2BF', 'hex:282C34', 'hex:282C34', 'hex:282C34'],
-      bg: ['hex:61AFEF', 'hex:3E4452', 'hex:98C379', 'hex:E06C75', 'hex:E5C07B'],
-    },
-  },
-  tokyonight: {
-    name: 'Tokyo Night',
-    description: 'Dark blue-purple night palette',
-    1: {
-      fg: ['brightWhite', 'black', 'brightWhite', 'black', 'black'],
-      bg: ['bgBlue', 'bgBrightWhite', 'bgMagenta', 'bgBrightYellow', 'bgBrightCyan'],
-    },
-    2: {
-      fg: ['ansi256:16', 'ansi256:234', 'ansi256:16', 'ansi256:234', 'ansi256:234'],
-      bg: ['ansi256:111', 'ansi256:248', 'ansi256:176', 'ansi256:221', 'ansi256:80'],
-    },
-    3: {
-      fg: ['hex:1A1B26', 'hex:1A1B26', 'hex:1A1B26', 'hex:1A1B26', 'hex:1A1B26'],
-      bg: ['hex:7AA2F7', 'hex:D5D6DB', 'hex:BB9AF7', 'hex:E0AF68', 'hex:7DCFFF'],
-    },
-  },
-  ocean: {
-    name: 'Ocean',
-    description: 'Deep ocean blue-slate gradient',
-    1: {
-      fg: ['brightWhite', 'brightWhite', 'brightWhite', 'brightWhite'],
-      bg: ['bgBlue', 'bgCyan', 'bgBrightBlue', 'bgBrightBlack'],
-    },
-    2: {
-      fg: ['ansi256:231', 'ansi256:231', 'ansi256:231', 'ansi256:231'],
-      bg: ['ansi256:24', 'ansi256:30', 'ansi256:25', 'ansi256:60'],
-    },
-    3: {
-      fg: ['hex:F8FAFC', 'hex:F8FAFC', 'hex:F8FAFC', 'hex:F8FAFC'],
-      bg: ['hex:234963', 'hex:285969', 'hex:305575', 'hex:434E75'],
-    },
-  },
-  forest: {
-    name: 'Forest',
-    description: 'Deep forest emerald-pine tones',
-    1: {
-      fg: ['brightWhite', 'brightWhite', 'brightWhite', 'brightWhite'],
-      bg: ['bgGreen', 'bgBrightBlack', 'bgCyan', 'bgBlue'],
-    },
-    2: {
-      fg: ['ansi256:231', 'ansi256:231', 'ansi256:231', 'ansi256:231'],
-      bg: ['ansi256:23', 'ansi256:29', 'ansi256:65', 'ansi256:24'],
-    },
-    3: {
-      fg: ['hex:F8FAFC', 'hex:F8FAFC', 'hex:F8FAFC', 'hex:F8FAFC'],
-      bg: ['hex:294A40', 'hex:36563E', 'hex:405A35', 'hex:345254'],
-    },
-  },
-  dusk: {
-    name: 'Dusk',
-    description: 'Twilight plum and slate hues',
-    1: {
-      fg: ['brightWhite', 'brightWhite', 'brightWhite', 'brightWhite'],
-      bg: ['bgMagenta', 'bgRed', 'bgBlue', 'bgBrightBlack'],
-    },
-    2: {
-      fg: ['ansi256:231', 'ansi256:231', 'ansi256:231', 'ansi256:231'],
-      bg: ['ansi256:53', 'ansi256:95', 'ansi256:60', 'ansi256:24'],
-    },
-    3: {
-      fg: ['hex:F8FAFC', 'hex:F8FAFC', 'hex:F8FAFC', 'hex:F8FAFC'],
-      bg: ['hex:503752', 'hex:634154', 'hex:514666', 'hex:384D65'],
-    },
-  },
+  custom: { name: 'Custom', description: 'Uses individual widget colors' },
+  nord: t('Nord', 'Arctic, north-bluish color palette',
+    'black brightWhite brightWhite black black', 'bgBrightCyan bgBrightBlack bgBlue bgBrightYellow bgBrightGreen',
+    '16 254 231 231 16', '73 239 25 96 152',
+    '2E3440 D8DEE9 FDF6E3 2E3440 2E3440', '88C0D0 4C566A 5E81AC B48EAD A3BE8C'),
+  'nord-aurora': t('Nord Aurora', 'Vibrant northern lights inspired palette',
+    'brightWhite black black black black', 'bgRed bgBrightYellow bgBrightBlue bgGreen bgBrightMagenta',
+    '231 16 231 16 16', '131 220 68 108 176',
+    'ECEFF4 2E3440 FDF6E3 2E3440 2E3440', 'BF616A EBCB8B 5E81AC A3BE8C B48EAD'),
+  monokai: t('Monokai', 'Vibrant dark editor theme',
+    'black brightWhite black white black', 'bgBrightGreen bgBrightBlack bgBrightYellow bgMagenta bgBrightCyan',
+    '235 255 235 16 235', '148 238 186 141 81',
+    '272822 F8F8F2 272822 272822 272822', 'A6E22E 49483E E6DB74 AE81FF 66D9EF'),
+  solarized: t('Solarized', 'Precision colors for machines and people',
+    'brightWhite black brightWhite black black', 'bgBlue bgBrightYellow bgBrightBlack bgCyan bgBrightWhite',
+    '231 234 254 16 234', '33 136 240 37 254',
+    '073642 073642 FDF6E3 073642 073642', '268BD2 B58900 586E75 2AA198 EEE8D5'),
+  minimal: t('Minimal', 'Clean grayscale contrast',
+    'brightWhite black white black black', 'bgBrightBlack bgBrightWhite bgBlack bgWhite bgBrightWhite',
+    '255 232 255 232 252', '240 251 233 248 236',
+    'FFFFFF 1C1C1C FFFFFF 1C1C1C E4E4E4', '585858 D0D0D0 1A1A1A A8A8A8 303030'),
+  dracula: t('Dracula', 'Dark vampire theme with purple and pink accents',
+    'brightWhite black brightWhite black white', 'bgMagenta bgBrightWhite bgRed bgBrightCyan bgBrightBlack',
+    '235 235 235 235 231', '141 253 204 117 236',
+    '282A36 282A36 282A36 282A36 F8F8F2', 'BD93F9 F8F8F2 FF5555 8BE9FD 44475A'),
+  catppuccin: t('Catppuccin', 'Soothing pastel theme',
+    'black brightWhite black brightWhite black', 'bgBrightMagenta bgBrightBlack bgBrightGreen bgBlue bgBrightYellow',
+    '235 255 235 235 235', '176 238 150 210 111',
+    '1E1E2E CDD6F4 1E1E2E 1E1E2E CDD6F4', 'CBA6F7 45475A A6E3A1 F38BA8 585B70'),
+  gruvbox: t('Gruvbox', 'Retro groove warm colors',
+    'brightWhite black black brightWhite black', 'bgRed bgBrightYellow bgBrightWhite bgBlue bgBrightGreen',
+    '16 235 235 16 235', '167 214 246 109 142',
+    'EBDBB2 282828 282828 FDF6E3 282828', 'CC241D FABD2F A89984 458588 98971A'),
+  onedark: t('One Dark', 'Atom One Dark inspired palette',
+    'black brightWhite black brightWhite black', 'bgBrightBlue bgBrightBlack bgBrightGreen bgRed bgBrightYellow',
+    '235 251 235 16 235', '75 237 114 204 180',
+    '282C34 ABB2BF 282C34 282C34 282C34', '61AFEF 3E4452 98C379 E06C75 E5C07B'),
+  tokyonight: t('Tokyo Night', 'Dark blue-purple night palette',
+    'brightWhite black brightWhite black black', 'bgBlue bgBrightWhite bgMagenta bgBrightYellow bgBrightCyan',
+    '16 234 16 234 234', '111 248 176 221 80',
+    '1A1B26 1A1B26 1A1B26 1A1B26 1A1B26', '7AA2F7 D5D6DB BB9AF7 E0AF68 7DCFFF'),
+  ocean: t('Ocean', 'Deep ocean blue-slate gradient',
+    'brightWhite brightWhite brightWhite brightWhite', 'bgBlue bgCyan bgBrightBlue bgBrightBlack',
+    '231 231 231 231', '24 30 25 60',
+    'F8FAFC F8FAFC F8FAFC F8FAFC', '234963 285969 305575 434E75'),
+  forest: t('Forest', 'Deep forest emerald-pine tones',
+    'brightWhite brightWhite brightWhite brightWhite', 'bgGreen bgBrightBlack bgCyan bgBlue',
+    '231 231 231 231', '23 29 65 24',
+    'F8FAFC F8FAFC F8FAFC F8FAFC', '294A40 36563E 405A35 345254'),
+  dusk: t('Dusk', 'Twilight plum and slate hues',
+    'brightWhite brightWhite brightWhite brightWhite', 'bgMagenta bgRed bgBlue bgBrightBlack',
+    '231 231 231 231', '53 95 60 24',
+    'F8FAFC F8FAFC F8FAFC F8FAFC', '503752 634154 514666 384D65'),
 };

@@ -12,12 +12,10 @@ export interface AgyStatusLineConfig {
   [key: string]: unknown;
 }
 
-export function getAgySettingsPath(): string {
-  if (process.env.AGY_STATUSLINE_SETTINGS) {
-    return path.resolve(process.env.AGY_STATUSLINE_SETTINGS);
-  }
-  return path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
-}
+export const getAgySettingsPath = (): string =>
+  process.env.AGY_STATUSLINE_SETTINGS
+    ? path.resolve(process.env.AGY_STATUSLINE_SETTINGS)
+    : path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
 
 export function readAgySettings(): Record<string, unknown> {
   const file = getAgySettingsPath();
@@ -31,81 +29,46 @@ export function readAgySettings(): Record<string, unknown> {
 
 export function getAgyStatusLineConfig(): AgyStatusLineConfig | null {
   try {
-    const doc = readAgySettings();
-    const sl = doc.statusLine;
-    if (!sl || typeof sl !== 'object' || Array.isArray(sl)) return null;
-    return sl as AgyStatusLineConfig;
+    const sl = readAgySettings().statusLine;
+    return sl && typeof sl === 'object' && !Array.isArray(sl) ? (sl as AgyStatusLineConfig) : null;
   } catch {
     return null;
   }
 }
 
-export function isAgyInstalled(): boolean {
-  const sl = getAgyStatusLineConfig();
-  return Boolean(sl?.command && sl.command.includes('agy-statusline'));
-}
+export const isAgyInstalled = (): boolean =>
+  Boolean(getAgyStatusLineConfig()?.command?.includes('agy-statusline'));
 
 export function buildStatusLineCommand(binPath?: string): string {
-  if (!binPath) {
-    return 'agy-statusline render';
-  }
-  const quote =
-    process.platform === 'win32'
-      ? (s: string) => `"${s}"`
-      : (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
-  return `${[process.execPath, binPath].map(quote).join(' ')} render`;
+  if (!binPath) return 'agy-statusline render';
+  const quote = process.platform === 'win32' ? (s: string) => `"${s}"` : (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+  return `${quote(process.execPath)} ${quote(binPath)} render`;
 }
 
-export function installAgyStatusLine(
-  command: string,
-  options: { padding?: number; stack_with_default?: boolean; enabled?: boolean } = {},
-): string {
+function patchStatusLine(patch: Record<string, unknown>): string {
   const file = getAgySettingsPath();
   const doc = readAgySettings();
   const existing =
     doc.statusLine && typeof doc.statusLine === 'object' && !Array.isArray(doc.statusLine)
       ? (doc.statusLine as Record<string, unknown>)
       : {};
-
-  doc.statusLine = {
-    ...existing,
-    type: 'command',
-    command,
-    enabled: options.enabled ?? true,
-    ...(options.padding !== undefined ? { padding: options.padding } : {}),
-    ...(options.stack_with_default !== undefined
-      ? { stack_with_default: options.stack_with_default }
-      : {}),
-  };
-
+  const next: Record<string, unknown> = { ...existing };
+  for (const [k, v] of Object.entries(patch)) if (v !== undefined) next[k] = v;
+  doc.statusLine = next;
   writeAtomicJson(file, doc);
   return file;
 }
 
-export function updateAgyStatusLineOptions(options: {
+export const installAgyStatusLine = (
+  command: string,
+  options: { padding?: number; stack_with_default?: boolean; enabled?: boolean } = {},
+): string => patchStatusLine({ type: 'command', command, enabled: options.enabled ?? true, ...options });
+
+export const updateAgyStatusLineOptions = (options: {
   enabled?: boolean;
   padding?: number;
   stack_with_default?: boolean;
-}): string {
-  const file = getAgySettingsPath();
-  const doc = readAgySettings();
-  const existing =
-    doc.statusLine && typeof doc.statusLine === 'object' && !Array.isArray(doc.statusLine)
-      ? (doc.statusLine as Record<string, unknown>)
-      : {};
-
-  doc.statusLine = {
-    ...existing,
-    ...(options.enabled !== undefined ? { enabled: options.enabled } : {}),
-    ...(options.padding !== undefined ? { padding: options.padding } : {}),
-    ...(options.stack_with_default !== undefined
-      ? { stack_with_default: options.stack_with_default }
-      : {}),
-  };
-
-  writeAtomicJson(file, doc);
-  return file;
-}
+}): string => patchStatusLine(options);
 
 export function uninstallAgyStatusLine(): string {
   const file = getAgySettingsPath();

@@ -1,553 +1,331 @@
-import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { StatusJSON } from '../types/StatusJSON';
+import { expandTilde, shortHash, writeAtomicJson } from './config';
 
-export interface TranscriptTokenSpeeds {
-  inputTps: number | null;
-  outputTps: number | null;
-  totalTps: number | null;
-}
+export interface TranscriptTokenSpeeds { inputTps: number | null; outputTps: number | null; totalTps: number | null }
+export interface GetSessionDurationOptions { now?: number; cacheDir?: string; skipDiskCache?: boolean; baseDirs?: string[] }
 
-const MAX_TRANSCRIPT_TURN_MS = 600_000;
-const MIN_TRANSCRIPT_TURN_MS = 1000;
+const MAX_TURN_MS = 600_000, MIN_TURN_MS = 1000, CLOCK_VER = 1, CLOCK_TTL_MS = 7 * 86_400_000;
+const TS_RE = /(?<!\\)"(?:created_at|timestamp)"\s*:\s*(?:"([^"]+)"|(\d+(?:\.\d+)?))/;
+const PAREN_EFFORT_RE = /(?:^|\s)\((low|medium|high|xhigh|max)\)\s*$/i;
+const DELIM_EFFORT_RE = /(?:^|[-_/: ])(low|medium|high|xhigh|max)$/i;
+
+interface ClockState { version: typeof CLOCK_VER; startedAt: number }
+interface TailCache { size: number; mtimeMs: number; speeds?: TranscriptTokenSpeeds | null; plannerMs?: number | null; effort?: string | null }
+interface HeadCache { ino: number; birthtimeMs: number; minSize: number; startMs: number | null }
+
+const clockMem = new Map<string, ClockState>();
+const tailMem = new Map<string, TailCache>();
+const headMem = new Map<string, HeadCache>();
+
+export function clearSessionClockCache(): void { clockMem.clear(); tailMem.clear(); headMem.clear(); }
 
 export function parseTimestampMs(val: unknown): number | null {
-  if (typeof val === 'number') {
-    return Number.isFinite(val) ? val : null;
-  }
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (trimmed.length === 0) return null;
-    const ms = Date.parse(trimmed);
-    return Number.isFinite(ms) ? ms : null;
-  }
-  return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val !== 'string') return null;
+  const s = val.trim();
+  if (!s) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
 }
 
-function extractTimestampFromRawLine(line: string): number | null {
-  try {
-    const parsed = JSON.parse(line) as { created_at?: unknown; timestamp?: unknown };
-    const ts = parseTimestampMs(parsed.created_at ?? parsed.timestamp);
-    if (ts !== null) return ts;
-  } catch {
-    // Line may be truncated at the buffer boundary; fall back to regex extraction.
+function extractTs(line: string): number | null {
+  if (line.charCodeAt(line.length - 1) === 0x7d) {
+    try {
+      const p = JSON.parse(line) as { created_at?: unknown; timestamp?: unknown };
+      const ts = parseTimestampMs(p.created_at ?? p.timestamp);
+      if (ts !== null) return ts;
+    } catch { /* truncated */ }
   }
-
-  const match = /(?<!\\)"(?:created_at|timestamp)"\s*:\s*(?:"([^"]+)"|(\d+(?:\.\d+)?))/.exec(line);
-  if (!match) return null;
-  if (match[1] !== undefined) return parseTimestampMs(match[1]);
-  if (match[2] !== undefined) return parseTimestampMs(Number(match[2]));
-  return null;
+  const m = TS_RE.exec(line);
+  return m ? (m[1] !== undefined ? parseTimestampMs(m[1]) : m[2] !== undefined ? parseTimestampMs(Number(m[2])) : null) : null;
 }
 
-function readTailTranscriptEntries(
-  transcriptPath: string,
+const getStat = (p: string): fs.Stats | null => { try { return fs.statSync(p); } catch { return null; } };
+const posNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+function forEachLineReverse(text: string, fn: (line: string) => boolean): void {
+  for (let end = text.length; end > 0; ) {
+    const nl = text.lastIndexOf('\n', end - 1);
+    const line = text.slice(nl + 1, end).trim();
+    if (line && fn(line)) return;
+    end = nl;
+  }
+}
+
+function scanTail<K extends 'speeds' | 'plannerMs' | 'effort', T>(
+  tp: string | null | undefined,
+  field: K,
   maxBytes: number,
-): Array<Record<string, unknown>> {
-  let fd: number;
-  try {
-    fd = fs.openSync(transcriptPath, 'r');
-  } catch {
-    return [];
+  scanChunk: (text: string) => { done: boolean; value: T },
+  fallback: T,
+): T | null {
+  if (!tp) return null;
+  const stat0 = getStat(tp);
+  if (!stat0) return null;
+  const hit = tailMem.get(tp);
+  if (hit && hit.size === stat0.size && hit.mtimeMs === stat0.mtimeMs && field in hit) {
+    return (hit[field] ?? null) as T | null;
   }
-
+  let fd: number;
+  try { fd = fs.openSync(tp, 'r'); } catch { return null; }
   try {
-    const stat = fs.fstatSync(fd);
-    const size = stat.size;
-    if (!Number.isFinite(size) || size <= 0) return [];
-
-    const startPos = Math.max(0, size - maxBytes);
-    const bytesToRead = size - startPos;
-    const buf = Buffer.alloc(bytesToRead);
-    const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, startPos);
-    if (bytesRead <= 0) return [];
-
-    let text = buf.toString('utf8', 0, bytesRead);
-    if (startPos > 0) {
-      const firstNewline = text.indexOf('\n');
-      if (firstNewline === -1) return [];
-      text = text.slice(firstNewline + 1);
-    }
-
-    const entries: Array<Record<string, unknown>> = [];
-    for (const rawLine of text.split('\n')) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          entries.push(parsed as Record<string, unknown>);
+    const st = fs.fstatSync(fd), size = st.size;
+    let value: T = fallback;
+    if (Number.isFinite(size) && size > 0) {
+      const steps = maxBytes <= 8192 ? [maxBytes] : maxBytes <= 65_536 ? [8192, maxBytes] : [8192, 65_536, maxBytes];
+      for (let s = 0; s < steps.length; s++) {
+        const want = Math.min(size, steps[s]), start = size - want, buf = Buffer.allocUnsafe(want);
+        const n = fs.readSync(fd, buf, 0, want, start);
+        if (n <= 0) break;
+        let text = buf.toString('utf8', 0, n);
+        if (start > 0) {
+          const nl = text.indexOf('\n');
+          if (nl === -1) { if (want >= size || s === steps.length - 1) break; continue; }
+          text = text.slice(nl + 1);
         }
-      } catch {
-        // Skip malformed or concurrently flushed partial lines.
+        const res = scanChunk(text);
+        value = res.value;
+        if (res.done || want >= size || s === steps.length - 1) break;
       }
     }
-    return entries;
-  } catch {
-    return [];
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore close errors
+    let entry = tailMem.get(tp);
+    if (!entry || entry.size !== size || entry.mtimeMs !== st.mtimeMs) {
+      if (tailMem.size >= 32) tailMem.clear();
+      entry = { size, mtimeMs: st.mtimeMs };
+      tailMem.set(tp, entry);
     }
-  }
+    (entry as unknown as Record<string, unknown>)[field] = value;
+    return value;
+  } catch { return null; }
+  finally { try { fs.closeSync(fd); } catch { /* ignore */ } }
 }
 
-/**
- * Estimates token throughput from the most recent completed PLANNER_RESPONSE -> non-USER_INPUT
- * step pair at the tail of `transcript.jsonl`.
- */
-export function getTranscriptTokenSpeeds(
-  transcriptPath: string | null | undefined,
-): TranscriptTokenSpeeds | null {
-  if (!transcriptPath) return null;
-  const entries = readTailTranscriptEntries(transcriptPath, 131_072);
-  if (entries.length < 2) return null;
+export const getTranscriptTokenSpeeds = (tp: string | null | undefined): TranscriptTokenSpeeds | null =>
+  scanTail(tp, 'speeds', 131_072, (text) => {
+    let nextGenMs: number | null = null, found: TranscriptTokenSpeeds | null = null;
+    forEachLineReverse(text, (line) => {
+      if (line.charCodeAt(0) !== 0x7b || line.charCodeAt(line.length - 1) !== 0x7d) return false;
+      const hasGen = line.includes('"GENERIC"'), hasPlan = nextGenMs !== null && line.includes('"PLANNER_RESPONSE"');
+      if (!hasGen && !hasPlan) {
+        if (nextGenMs !== null) {
+          try { const o = JSON.parse(line); if (o && typeof o === 'object' && !Array.isArray(o)) nextGenMs = null; } catch { /* skip */ }
+        }
+        return false;
+      }
+      let obj: Record<string, unknown>;
+      try {
+        const p: unknown = JSON.parse(line);
+        if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+        obj = p as Record<string, unknown>;
+      } catch { return false; }
+      if (obj.type === 'GENERIC') { nextGenMs = parseTimestampMs(obj.created_at ?? obj.timestamp); return false; }
+      if (obj.type === 'PLANNER_RESPONSE' && nextGenMs !== null) {
+        const endMs = nextGenMs; nextGenMs = null;
+        if (Array.isArray(obj.tool_calls) && obj.tool_calls.length === 0) return false;
+        const startMs = parseTimestampMs(obj.created_at ?? obj.timestamp);
+        if (startMs === null) return false;
+        const dt = endMs - startMs;
+        if (dt < MIN_TURN_MS || dt > MAX_TURN_MS) return false;
+        const outTok = posNum(obj.output_tokens), rawIn = posNum(obj.input_tokens);
+        const inTok = rawIn !== null ? rawIn + (posNum(obj.cache_read_tokens) ?? 0) : null;
+        const sec = dt / 1000;
+        const outputTps = outTok !== null && outTok > 0 ? outTok / sec : null;
+        const inputTps = inTok !== null && inTok > 0 ? inTok / sec : null;
+        const tot = (inTok ?? 0) + (outTok ?? 0);
+        const totalTps = (inTok !== null || outTok !== null) && tot > 0 ? tot / sec : null;
+        if (outputTps !== null || inputTps !== null || totalTps !== null) { found = { inputTps, outputTps, totalTps }; return true; }
+      } else nextGenMs = null;
+      return false;
+    });
+    return { done: found !== null, value: found };
+  }, null);
 
-  for (let i = entries.length - 2; i >= 0; i--) {
-    const cur = entries[i];
-    const next = entries[i + 1];
-    if (!cur || cur.type !== 'PLANNER_RESPONSE') continue;
-    if (Array.isArray(cur.tool_calls) && cur.tool_calls.length === 0) continue;
-    if (!next || next.type !== 'GENERIC') continue;
+export const getLatestPlannerStartMs = (tp: string | null | undefined): number | null =>
+  scanTail(tp, 'plannerMs', 65_536, (text) => {
+    let found: number | null = null;
+    forEachLineReverse(text, (line) => {
+      if (!line.includes('"PLANNER_RESPONSE"')) return false;
+      try {
+        const o = JSON.parse(line) as Record<string, unknown>;
+        if (o?.type === 'PLANNER_RESPONSE') {
+          const ts = parseTimestampMs(o.created_at ?? o.timestamp);
+          if (ts !== null) { found = ts; return true; }
+        }
+      } catch { /* skip */ }
+      return false;
+    });
+    return { done: found !== null, value: found };
+  }, null);
 
-    const startMs = parseTimestampMs(cur.created_at ?? cur.timestamp);
-    const endMs = parseTimestampMs(next.created_at ?? next.timestamp);
-    if (startMs === null || endMs === null) continue;
-
-    const dtMs = endMs - startMs;
-    if (dtMs < MIN_TRANSCRIPT_TURN_MS || dtMs > MAX_TRANSCRIPT_TURN_MS) continue;
-
-    const outTokens =
-      typeof cur.output_tokens === 'number' && Number.isFinite(cur.output_tokens) && cur.output_tokens >= 0
-        ? cur.output_tokens
-        : null;
-    const inTokens =
-      typeof cur.input_tokens === 'number' && Number.isFinite(cur.input_tokens) && cur.input_tokens >= 0
-        ? cur.input_tokens +
-          (typeof cur.cache_read_tokens === 'number' &&
-          Number.isFinite(cur.cache_read_tokens) &&
-          cur.cache_read_tokens >= 0
-            ? cur.cache_read_tokens
-            : 0)
-        : null;
-
-    const dtSec = dtMs / 1000;
-    const outputTps = outTokens !== null && outTokens > 0 ? outTokens / dtSec : null;
-    const inputTps = inTokens !== null && inTokens > 0 ? inTokens / dtSec : null;
-    const totalTokens = (inTokens ?? 0) + (outTokens ?? 0);
-    const totalTps =
-      (inTokens !== null || outTokens !== null) && totalTokens > 0 ? totalTokens / dtSec : null;
-
-    if (outputTps !== null || inputTps !== null || totalTps !== null) {
-      return { inputTps, outputTps, totalTps };
-    }
-  }
-
-  return null;
-}
-
-/**
- * Returns the `created_at`/`timestamp` epoch ms of the latest PLANNER_RESPONSE entry
- * near the tail of `transcript.jsonl`.
- */
-export function getLatestPlannerStartMs(transcriptPath: string | null | undefined): number | null {
-  if (!transcriptPath) return null;
-  const entries = readTailTranscriptEntries(transcriptPath, 65_536);
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i];
-    if (entry?.type === 'PLANNER_RESPONSE') {
-      const ts = parseTimestampMs(entry.created_at ?? entry.timestamp);
-      if (ts !== null) return ts;
-    }
-  }
-  return null;
-}
-
-const PAREN_EFFORT_RE = /(?:^|\s)\((low|medium|high|xhigh|max)\)\s*$/i;
-const DELIMITED_EFFORT_RE = /(?:^|[-_/: ])(low|medium|high|xhigh|max)$/i;
-
-/**
- * Extracts a reasoning effort level from a model ID or display name suffix
- * (e.g. "Gemini 4 Neon (High)" or "gemini-4-neon-high" -> "high").
- */
 export function extractEffortFromModelName(name: string | null | undefined): string | null {
   if (typeof name !== 'string') return null;
-  const trimmed = name.trim();
-  if (!trimmed) return null;
-
-  const parenMatch = PAREN_EFFORT_RE.exec(trimmed);
-  if (parenMatch?.[1]) {
-    return parenMatch[1].toLowerCase();
-  }
-
-  const delimitedMatch = DELIMITED_EFFORT_RE.exec(trimmed);
-  if (delimitedMatch?.[1]) {
-    return delimitedMatch[1].toLowerCase();
-  }
-
-  return null;
+  const s = name.trim();
+  if (!s) return null;
+  const m = PAREN_EFFORT_RE.exec(s) ?? DELIM_EFFORT_RE.exec(s);
+  return m?.[1] ? m[1].toLowerCase() : null;
 }
 
-/**
- * Reads the effort level from the latest `PLANNER_RESPONSE` entry in `transcript.jsonl`.
- * Stops immediately once the latest `PLANNER_RESPONSE` with model/effort metadata is inspected.
- */
-export function getLatestTranscriptEffort(transcriptPath: string | null | undefined): string | null {
-  if (!transcriptPath) return null;
-  const entries = readTailTranscriptEntries(transcriptPath, 262_144);
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i];
-    if (!entry || entry.type !== 'PLANNER_RESPONSE') continue;
+export const getLatestTranscriptEffort = (tp: string | null | undefined): string | null =>
+  scanTail(tp, 'effort', 262_144, (text) => {
+    let decided = false, found: string | null = null;
+    forEachLineReverse(text, (line) => {
+      if (!line.includes('"PLANNER_RESPONSE"')) return false;
+      try {
+        const e = JSON.parse(line) as Record<string, unknown>;
+        if (!e || e.type !== 'PLANNER_RESPONSE') return false;
+        if (typeof e.effort === 'string' && e.effort.trim()) { decided = true; found = e.effort.trim(); return true; }
+        if (typeof e.model === 'string' && e.model.trim()) { decided = true; found = extractEffortFromModelName(e.model); return true; }
+        if (e.model && typeof e.model === 'object' && !Array.isArray(e.model)) {
+          const m = e.model as { effort?: unknown; display_name?: unknown; id?: unknown };
+          if (typeof m.effort === 'string' && m.effort.trim()) { decided = true; found = m.effort.trim(); return true; }
+          const dn = typeof m.display_name === 'string' ? m.display_name.trim() : '';
+          const id = typeof m.id === 'string' ? m.id.trim() : '';
+          if (dn || id) { decided = true; found = extractEffortFromModelName(dn) ?? extractEffortFromModelName(id); return true; }
+        }
+      } catch { /* skip */ }
+      return false;
+    });
+    return { done: decided, value: found };
+  }, null);
 
-    if (typeof entry.effort === 'string' && entry.effort.trim()) {
-      return entry.effort.trim();
-    }
-
-    if (typeof entry.model === 'string' && entry.model.trim()) {
-      return extractEffortFromModelName(entry.model);
-    }
-
-    if (entry.model && typeof entry.model === 'object' && !Array.isArray(entry.model)) {
-      const modelObj = entry.model as { effort?: unknown; display_name?: unknown; id?: unknown };
-      if (typeof modelObj.effort === 'string' && modelObj.effort.trim()) {
-        return modelObj.effort.trim();
-      }
-      const displayName = typeof modelObj.display_name === 'string' ? modelObj.display_name.trim() : '';
-      const id = typeof modelObj.id === 'string' ? modelObj.id.trim() : '';
-      if (displayName || id) {
-        return extractEffortFromModelName(displayName) ?? extractEffortFromModelName(id);
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * Resolves reasoning effort from `data.model` (`effort`, `display_name`, `id`, or string)
- * and falls back to the latest `PLANNER_RESPONSE` in the resolved conversation transcript.
- */
-export function resolveThinkingEffort(
-  data: StatusJSON | undefined,
-  baseDirsOverride?: string[],
-): string | null {
+export function resolveThinkingEffort(data: StatusJSON | undefined, baseDirs?: string[]): string | null {
   if (!data) return null;
-
-  const model = data.model;
-  if (typeof model === 'object' && model !== null) {
-    if (typeof model.effort === 'string' && model.effort.trim()) {
-      return model.effort.trim();
-    }
-    const fromDisplay = extractEffortFromModelName(model.display_name);
-    if (fromDisplay) return fromDisplay;
-    const fromId = extractEffortFromModelName(model.id);
-    if (fromId) return fromId;
-  } else if (typeof model === 'string') {
-    const fromStr = extractEffortFromModelName(model);
-    if (fromStr) return fromStr;
+  const m = data.model;
+  if (typeof m === 'object' && m !== null) {
+    if (typeof m.effort === 'string' && m.effort.trim()) return m.effort.trim();
+    const n = extractEffortFromModelName(m.display_name) ?? extractEffortFromModelName(m.id);
+    if (n) return n;
+  } else if (typeof m === 'string') {
+    const n = extractEffortFromModelName(m);
+    if (n) return n;
   }
-
-  const transcriptPath = resolveTranscriptPath(data, baseDirsOverride);
-  return getLatestTranscriptEffort(transcriptPath);
+  return getLatestTranscriptEffort(resolveTranscriptPath(data, baseDirs));
 }
 
-export interface GetSessionDurationOptions {
-  now?: number;
-  cacheDir?: string;
-  skipDiskCache?: boolean;
-  baseDirs?: string[];
-}
+const isSafeId = (id: string) => id.length > 0 && id !== '.' && id !== '..' && !/[\\/\0]/.test(id);
 
-const SESSION_CLOCK_CACHE_VERSION = 1;
-const SESSION_CLOCK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-
-interface SessionClockState {
-  version: typeof SESSION_CLOCK_CACHE_VERSION;
-  startedAt: number;
-}
-
-const memorySessionClockCache = new Map<string, SessionClockState>();
-
-export function clearSessionClockCache(): void {
-  memorySessionClockCache.clear();
-}
-
-function expandHomeDir(inputPath: string): string {
-  if (inputPath === '~') return os.homedir();
-  if (inputPath.startsWith('~/') || inputPath.startsWith('~\\')) {
-    return path.join(os.homedir(), inputPath.slice(2));
-  }
-  return inputPath;
-}
-
-function isSafeSessionId(id: string): boolean {
-  return (
-    id.length > 0 &&
-    id !== '.' &&
-    id !== '..' &&
-    !id.includes('/') &&
-    !id.includes('\\') &&
-    !id.includes('\0')
-  );
-}
-
-function isExistingFile(filePath: string): boolean {
-  try {
-    return fs.statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Resolves the actual transcript JSONL file path for an Antigravity CLI session.
- * Handles omitted `transcript_path`, legacy/non-`.system_generated/logs/` paths,
- * `.gemini/antigravity` vs `.gemini/antigravity-cli` mismatches, and lookup by `conversation_id`/`session_id`.
- */
-export function resolveTranscriptPath(
-  data: StatusJSON | undefined,
-  baseDirsOverride?: string[],
-): string | null {
+function resolveTranscriptWithStat(data: StatusJSON | undefined, baseDirsOverride?: string[]): { path: string; stat: fs.Stats } | null {
   if (!data) return null;
-
-  const candidates: string[] = [];
-  const seen = new Set<string>();
-  const addCandidate = (p: string): void => {
-    const trimmed = p.trim();
-    if (!trimmed) return;
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      candidates.push(trimmed);
-    }
-  };
-
-  const addPathVariants = (rawPath: string): void => {
-    addCandidate(rawPath);
-    const base = path.basename(rawPath);
-    const dir = path.dirname(rawPath);
+  const seen = new Set<string>(), candidates: string[] = [];
+  const add = (p: string) => { const s = p.trim(); if (s && !seen.has(s)) { seen.add(s); candidates.push(s); } };
+  const addVariants = (rawPath: string) => {
+    add(rawPath);
+    const base = path.basename(rawPath), dir = path.dirname(rawPath);
     if (base === 'transcript.jsonl' || base === 'transcript_full.jsonl') {
-      addCandidate(path.join(dir, '.system_generated', 'logs', base));
-      addCandidate(path.join(dir, '.system_generated', 'logs', 'transcript.jsonl'));
-      addCandidate(path.join(dir, 'transcript_full.jsonl'));
-      addCandidate(path.join(dir, '.system_generated', 'logs', 'transcript_full.jsonl'));
+      add(path.join(dir, '.system_generated', 'logs', base));
+      add(path.join(dir, '.system_generated', 'logs', 'transcript.jsonl'));
+      add(path.join(dir, 'transcript_full.jsonl'));
+      add(path.join(dir, '.system_generated', 'logs', 'transcript_full.jsonl'));
     } else if (!rawPath.endsWith('.jsonl')) {
-      addCandidate(path.join(rawPath, '.system_generated', 'logs', 'transcript.jsonl'));
-      addCandidate(path.join(rawPath, 'transcript.jsonl'));
+      add(path.join(rawPath, '.system_generated', 'logs', 'transcript.jsonl'));
+      add(path.join(rawPath, 'transcript.jsonl'));
     }
   };
 
-  const rawTranscriptPath = typeof data.transcript_path === 'string' ? data.transcript_path.trim() : '';
-  if (rawTranscriptPath) {
-    const expanded = expandHomeDir(rawTranscriptPath);
-    addPathVariants(expanded);
-
-    if (/([/\\]\.gemini[/\\])antigravity([/\\])/.test(expanded)) {
-      addPathVariants(expanded.replace(/([/\\]\.gemini[/\\])antigravity([/\\])/, '$1antigravity-cli$2'));
-    } else if (/([/\\]\.gemini[/\\])antigravity-cli([/\\])/.test(expanded)) {
-      addPathVariants(expanded.replace(/([/\\]\.gemini[/\\])antigravity-cli([/\\])/, '$1antigravity$2'));
-    }
+  const rawTp = typeof data.transcript_path === 'string' ? data.transcript_path.trim() : '';
+  if (rawTp) {
+    const exp = expandTilde(rawTp);
+    addVariants(exp);
+    if (/([/\\]\.gemini[/\\])antigravity([/\\])/.test(exp)) addVariants(exp.replace(/([/\\]\.gemini[/\\])antigravity([/\\])/, '$1antigravity-cli$2'));
+    else if (/([/\\]\.gemini[/\\])antigravity-cli([/\\])/.test(exp)) addVariants(exp.replace(/([/\\]\.gemini[/\\])antigravity-cli([/\\])/, '$1antigravity$2'));
   }
 
-  const ids: string[] = [];
-  for (const rawId of [data.conversation_id, data.session_id]) {
-    if (typeof rawId !== 'string') continue;
-    const trimmed = rawId.trim();
-    if (isSafeSessionId(trimmed) && !ids.includes(trimmed)) {
-      ids.push(trimmed);
-    }
-  }
-
+  const ids = [...new Set([data.conversation_id, data.session_id].filter((x): x is string => typeof x === 'string').map((s) => s.trim()).filter(isSafeId))];
   if (ids.length > 0) {
-    const rawBaseDirs = baseDirsOverride ?? [
-      ...(process.env.AGY_STATUSLINE_SETTINGS
-        ? [path.dirname(path.resolve(process.env.AGY_STATUSLINE_SETTINGS))]
-        : []),
+    const rawDirs = baseDirsOverride ?? [
+      ...(process.env.AGY_STATUSLINE_SETTINGS ? [path.dirname(path.resolve(process.env.AGY_STATUSLINE_SETTINGS))] : []),
       path.join(os.homedir(), '.gemini', 'antigravity-cli'),
       path.join(os.homedir(), '.gemini', 'antigravity'),
     ];
-    const baseDirs: string[] = [];
-    for (const d of rawBaseDirs) {
-      const resolved = expandHomeDir(d.trim());
-      if (resolved && !baseDirs.includes(resolved)) {
-        baseDirs.push(resolved);
-      }
-    }
-
+    const dirs = [...new Set(rawDirs.map((d) => expandTilde(d.trim())).filter(Boolean))];
     for (const id of ids) {
-      for (const baseDir of baseDirs) {
-        addCandidate(path.join(baseDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'));
-        addCandidate(path.join(baseDir, 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl'));
-        addCandidate(path.join(baseDir, 'brain', id, 'transcript.jsonl'));
+      for (const bd of dirs) {
+        add(path.join(bd, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'));
+        add(path.join(bd, 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl'));
+        add(path.join(bd, 'brain', id, 'transcript.jsonl'));
       }
     }
   }
-
-  for (const candidate of candidates) {
-    if (isExistingFile(candidate)) {
-      return candidate;
-    }
+  for (let i = 0; i < candidates.length; i++) {
+    const st = getStat(candidates[i]);
+    if (st?.isFile()) return { path: candidates[i], stat: st };
   }
   return null;
 }
 
-function resolveSessionClockCacheDir(overrideDir?: string): string {
-  if (overrideDir) return overrideDir;
-  if (process.env.AGY_STATUSLINE_CACHE_DIR) {
-    return path.join(process.env.AGY_STATUSLINE_CACHE_DIR, 'session-clock');
-  }
-  return path.join(os.homedir(), '.cache', 'agy-statusline', 'session-clock');
-}
+export const resolveTranscriptPath = (data: StatusJSON | undefined, baseDirs?: string[]): string | null =>
+  resolveTranscriptWithStat(data, baseDirs)?.path ?? null;
 
-function getSessionClockCacheFile(sessionKey: string, cacheDir: string): string {
-  const hash = createHash('sha256').update(sessionKey).digest('hex').slice(0, 16);
-  return path.join(cacheDir, `session-${hash}.json`);
-}
-
-function isValidSessionClockState(raw: unknown, now: number): raw is SessionClockState {
+function isValidClock(raw: unknown, now: number): raw is ClockState {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
-  const s = raw as Partial<SessionClockState>;
-  if (s.version !== SESSION_CLOCK_CACHE_VERSION) return false;
-  if (typeof s.startedAt !== 'number' || !Number.isFinite(s.startedAt)) return false;
-  if (now - s.startedAt > SESSION_CLOCK_TTL_MS || s.startedAt > now + 5000) return false;
-  return true;
+  const s = raw as Partial<ClockState>;
+  return s.version === CLOCK_VER && typeof s.startedAt === 'number' && Number.isFinite(s.startedAt) &&
+    now - s.startedAt <= CLOCK_TTL_MS && s.startedAt <= now + 5000;
 }
 
-function readDiskSessionClock(cacheFile: string, now: number): SessionClockState | null {
-  try {
-    if (!fs.existsSync(cacheFile)) return null;
-    const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as unknown;
-    return isValidSessionClockState(raw, now) ? raw : null;
-  } catch {
-    return null;
+function cachedSessionStart(key: string, now: number, opts?: GetSessionDurationOptions): number {
+  const dir = opts?.cacheDir ?? (process.env.AGY_STATUSLINE_CACHE_DIR
+    ? path.join(process.env.AGY_STATUSLINE_CACHE_DIR, 'session-clock')
+    : path.join(os.homedir(), '.cache', 'agy-statusline', 'session-clock'));
+  const memKey = `${dir}\0${key}`;
+  const mem = clockMem.get(memKey);
+  if (mem && isValidClock(mem, now)) return mem.startedAt;
+  const file = opts?.skipDiskCache ? null : path.join(dir, `session-${shortHash(key)}.json`);
+  if (file) {
+    try { const d = JSON.parse(fs.readFileSync(file, 'utf8')); if (isValidClock(d, now)) { clockMem.set(memKey, d); return d.startedAt; } } catch { /* miss */ }
   }
-}
-
-function writeDiskSessionClock(cacheFile: string, state: SessionClockState): void {
-  const tmp = `${cacheFile}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(state), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, cacheFile);
-  } catch {
-    // Never fail statusline rendering due to cache write issues.
-  } finally {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      // ignore cleanup error
-    }
-  }
-}
-
-function resolveCachedSessionStartMs(
-  sessionKey: string,
-  now: number,
-  options?: GetSessionDurationOptions,
-): number {
-  const cacheDir = resolveSessionClockCacheDir(options?.cacheDir);
-  const memKey = `${cacheDir}\0${sessionKey}`;
-  const mem = memorySessionClockCache.get(memKey);
-  if (mem && isValidSessionClockState(mem, now)) {
-    return mem.startedAt;
-  }
-
-  const cacheFile = options?.skipDiskCache ? null : getSessionClockCacheFile(sessionKey, cacheDir);
-  if (cacheFile) {
-    const disk = readDiskSessionClock(cacheFile, now);
-    if (disk) {
-      memorySessionClockCache.set(memKey, disk);
-      return disk.startedAt;
-    }
-  }
-
-  const fresh: SessionClockState = {
-    version: SESSION_CLOCK_CACHE_VERSION,
-    startedAt: now,
-  };
-  memorySessionClockCache.set(memKey, fresh);
-  if (cacheFile) {
-    writeDiskSessionClock(cacheFile, fresh);
-  }
+  const fresh: ClockState = { version: CLOCK_VER, startedAt: now };
+  clockMem.set(memKey, fresh);
+  if (file) { try { writeAtomicJson(file, fresh, false); } catch { /* ignore */ } }
   return fresh.startedAt;
 }
 
-/**
- * Estimates elapsed session duration in milliseconds.
- * Uses `data.cost.total_duration_ms` (> 0) when present, otherwise resolves `transcript.jsonl`
- * (from `data.transcript_path` or `conversation_id`/`session_id`) to read its first timestamp
- * or file creation time, and finally falls back to a stateful per-session start-time cache.
- */
-export function getSessionDurationMs(
-  data: StatusJSON | undefined,
-  options?: GetSessionDurationOptions,
-): number | null {
+export function getSessionDurationMs(data: StatusJSON | undefined, opts?: GetSessionDurationOptions): number | null {
   if (!data) return null;
+  const now = opts?.now ?? Date.now();
+  const rep = data.cost?.total_duration_ms;
+  if (typeof rep === 'number' && Number.isFinite(rep) && rep > 0) return rep;
 
-  const now = options?.now ?? Date.now();
-  const reported = data.cost?.total_duration_ms;
-  if (typeof reported === 'number' && Number.isFinite(reported) && reported > 0) {
-    return reported;
-  }
-
-  const transcriptPath = resolveTranscriptPath(data, options?.baseDirs);
-  if (transcriptPath) {
-    try {
-      const stat = fs.statSync(transcriptPath);
+  const resolved = resolveTranscriptWithStat(data, opts?.baseDirs);
+  if (resolved) {
+    const { path: tp, stat } = resolved;
+    const cached = headMem.get(tp);
+    let startMs: number | null;
+    if (cached && cached.ino === stat.ino && cached.birthtimeMs === stat.birthtimeMs && stat.size >= cached.minSize) {
+      startMs = cached.startMs;
+    } else {
+      startMs = null;
       try {
-        const fd = fs.openSync(transcriptPath, 'r');
+        const fd = fs.openSync(tp, 'r');
         try {
-          const buf = Buffer.alloc(8192);
-          const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-          if (bytesRead > 0) {
-            const firstLine = buf.toString('utf8', 0, bytesRead).split('\n')[0]?.trim();
-            if (firstLine) {
-              const startMs = extractTimestampFromRawLine(firstLine);
-              if (startMs !== null) {
-                return Math.max(0, now - startMs);
-              }
+          const want = Math.min(8192, Math.max(0, stat.size));
+          if (want > 0) {
+            const buf = Buffer.allocUnsafe(want), n = fs.readSync(fd, buf, 0, want, 0);
+            if (n > 0) {
+              const raw = buf.toString('utf8', 0, n), nl = raw.indexOf('\n');
+              const first = (nl === -1 ? raw : raw.slice(0, nl)).trim();
+              if (first) startMs = extractTs(first);
             }
           }
-        } finally {
-          fs.closeSync(fd);
-        }
-      } catch {
-        // Fall through to file birthtime/ctime fallback if reading/parsing fails.
-      }
-
-      const birth = stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.ctimeMs;
-      if (Number.isFinite(birth) && birth > 0) {
-        return Math.max(0, now - birth);
-      }
-    } catch {
-      // Fall through to reported === 0 / stateful cache fallback.
+        } finally { fs.closeSync(fd); }
+      } catch { /* fallback */ }
+      if (headMem.size >= 32) headMem.clear();
+      headMem.set(tp, { ino: stat.ino, birthtimeMs: stat.birthtimeMs, minSize: stat.size > 0 ? 1 : 0, startMs });
     }
+    if (startMs !== null) return Math.max(0, now - startMs);
+    const birth = stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.ctimeMs;
+    if (Number.isFinite(birth) && birth > 0) return Math.max(0, now - birth);
   }
-
-  if (typeof reported === 'number' && Number.isFinite(reported) && reported === 0) {
-    return 0;
-  }
-
-  const convId = typeof data.conversation_id === 'string' ? data.conversation_id.trim() : '';
-  const sessId = typeof data.session_id === 'string' ? data.session_id.trim() : '';
-  const sessionKey = convId || sessId || null;
-  if (sessionKey) {
-    const startedAt = resolveCachedSessionStartMs(sessionKey, now, options);
-    return Math.max(0, now - startedAt);
-  }
-
-  return null;
+  if (typeof rep === 'number' && Number.isFinite(rep) && rep === 0) return 0;
+  const key = (typeof data.conversation_id === 'string' && data.conversation_id.trim()) ||
+    (typeof data.session_id === 'string' && data.session_id.trim()) || null;
+  return key ? Math.max(0, now - cachedSessionStart(key, now, opts)) : null;
 }
 
 export function formatDurationMs(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const hours = Math.floor(totalSec / 3600);
-  const minutes = Math.floor((totalSec % 3600) / 60);
-  const seconds = totalSec % 60;
-
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${seconds}s`;
-  return `${seconds}s`;
+  const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
 }

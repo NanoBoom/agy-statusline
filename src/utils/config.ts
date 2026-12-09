@@ -1,298 +1,138 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  CURRENT_VERSION,
-  DEFAULT_SETTINGS,
-  SettingsSchema,
-  type Settings,
+  CURRENT_VERSION, DEFAULT_SETTINGS, SettingsSchema,
+  parseGlobalNumberFormat, parseNumberFormat, type Settings, type WidgetItem,
 } from '../types/Settings';
-import type { WidgetItem } from '../types/Widget';
 import { isKnownWidgetType, resolveWidgetType } from '../widgets/registry';
 import { isValidColorSpec } from './colors';
-import { generateGuid } from './guid';
 import { POWERLINE_THEMES } from './themes';
 
 let customConfigPath: string | null = null;
 let lastConfigLoadError: string | null = null;
 
-export function getDefaultConfigPath(): string {
-  if (process.env.AGY_STATUSLINE_CONFIG) {
-    return path.resolve(process.env.AGY_STATUSLINE_CONFIG);
-  }
-  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-  return path.join(xdg, 'agy-statusline', 'settings.json');
-}
-
-export function initConfigPath(filePath?: string): void {
-  customConfigPath = filePath ? path.resolve(filePath) : null;
-}
-
-export function getConfigPath(): string {
-  return customConfigPath ?? getDefaultConfigPath();
-}
-
-export function getConfigLoadError(): string | null {
-  return lastConfigLoadError;
-}
-
-export function cloneSettings(settings: Settings): Settings {
-  return JSON.parse(JSON.stringify(settings)) as Settings;
-}
+export const shortHash = (key: string): string => createHash('sha256').update(key).digest('hex').slice(0, 16);
+export const expandTilde = (p: string): string =>
+  p === '~' ? os.homedir() : p.startsWith('~/') || p.startsWith('~\\') ? path.join(os.homedir(), p.slice(2)) : p;
+export const getDefaultConfigPath = (): string =>
+  process.env.AGY_STATUSLINE_CONFIG
+    ? path.resolve(process.env.AGY_STATUSLINE_CONFIG)
+    : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'agy-statusline', 'settings.json');
+export const initConfigPath = (filePath?: string): void => { customConfigPath = filePath ? path.resolve(filePath) : null; };
+export const getConfigPath = (): string => customConfigPath ?? getDefaultConfigPath();
+export const getConfigLoadError = (): string | null => lastConfigLoadError;
+export const cloneSettings = (settings: Settings): Settings => structuredClone(settings);
 
 export function readJsonFile(filePath: string): unknown {
-  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-  return JSON.parse(raw) as unknown;
+  const raw = fs.readFileSync(filePath, 'utf8');
+  return JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw) as unknown;
 }
 
-export function writeAtomicJson(filePath: string, data: unknown): void {
+export function writeAtomicJson(filePath: string, data: unknown, pretty = true): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  let target = filePath;
+  let target = filePath, mode = 0o600;
   try {
-    const lstat = fs.lstatSync(filePath);
-    if (lstat.isSymbolicLink()) {
-      try {
-        target = fs.realpathSync(filePath);
-      } catch {
-        target = path.resolve(path.dirname(filePath), fs.readlinkSync(filePath));
-      }
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      try { target = fs.realpathSync(filePath); } catch { target = path.resolve(path.dirname(filePath), fs.readlinkSync(filePath)); }
     }
-  } catch {
-    // file does not exist yet
-  }
-
-  let mode = 0o600;
-  try {
     mode = fs.statSync(target).mode & 0o777;
-  } catch {
-    // use default 0600
-  }
-
-  const tmp = `${target}.${randomUUID()}.tmp`;
+  } catch { /* new file */ }
+  const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode });
+    fs.writeFileSync(tmp, pretty ? JSON.stringify(data, null, 2) + '\n' : JSON.stringify(data), { flag: 'wx', mode });
     fs.renameSync(tmp, target);
-  } finally {
-    fs.rmSync(tmp, { force: true });
-  }
+  } finally { try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ } }
 }
 
-export interface ImportResult {
-  settings: Settings;
-  kept: string[];
-  warnings: string[];
-  presentKeys: (keyof Settings)[];
-}
+export interface ImportResult { settings: Settings; kept: string[]; warnings: string[]; presentKeys: (keyof Settings)[] }
+const isPlain = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
-}
-
-function sanitizeColor(
-  value: unknown,
-  label: string,
-  warnings: string[],
-): string | undefined {
+function sanitizeColor(value: unknown, label: string, warnings: string[]): string | undefined {
   if (value === undefined || value === null || value === 'none') return undefined;
   if (typeof value === 'string' && isValidColorSpec(value)) return value;
   warnings.push(`${label} color "${String(value)}" is invalid; using default`);
   return undefined;
 }
 
-/**
- * Imports and normalizes either an old agy-statusline v1 config or a ccstatusline v1-v4 config.
- */
 export function importConfigObject(raw: unknown): ImportResult {
-  if (!isPlainObject(raw) || !Array.isArray(raw.lines) || raw.lines.length === 0) {
+  if (!isPlain(raw) || !Array.isArray(raw.lines) || raw.lines.length === 0) {
     throw new Error('Configuration must contain a non-empty lines array.');
   }
-
-  const warnings: string[] = [];
-  const kept: string[] = [];
-  const presentKeys = new Set<keyof Settings>(['lines']);
+  const warnings: string[] = [], kept: string[] = [], keys = new Set<keyof Settings>(['lines']);
   const base = cloneSettings(DEFAULT_SETTINGS);
+  const set = <K extends keyof Settings>(k: K, v: Settings[K]) => { base[k] = v; keys.add(k); };
+  const setColor = (k: 'overrideForegroundColor' | 'overrideBackgroundColor', v: unknown, lbl: string) => {
+    const c = sanitizeColor(v, lbl, warnings); if (c) set(k, c);
+  };
 
-  // Detect old agy-statusline v1 schema (uses `join`, `separator`, `foreground`, `background`, `bold`)
-  const isAgyV1 =
-    raw.version === 1 &&
-    ('join' in raw || 'separator' in raw || 'foreground' in raw || 'background' in raw);
-
-  if (isAgyV1) {
-    if (typeof raw.join === 'string' && raw.join.length > 0) {
-      base.defaultSeparator = raw.join;
-      presentKeys.add('defaultSeparator');
-    }
-    if (typeof raw.foreground === 'string') {
-      base.overrideForegroundColor = sanitizeColor(raw.foreground, 'Global foreground', warnings);
-      if (base.overrideForegroundColor) presentKeys.add('overrideForegroundColor');
-    }
-    if (typeof raw.background === 'string') {
-      base.overrideBackgroundColor = sanitizeColor(raw.background, 'Global background', warnings);
-      if (base.overrideBackgroundColor) presentKeys.add('overrideBackgroundColor');
-    }
-    if (typeof raw.bold === 'boolean') {
-      base.globalBold = raw.bold;
-      presentKeys.add('globalBold');
-    }
-    if (typeof raw.inheritSeparatorColors === 'boolean') {
-      base.inheritSeparatorColors = raw.inheritSeparatorColors;
-      presentKeys.add('inheritSeparatorColors');
-    }
+  if (raw.version === 1 && ('join' in raw || 'separator' in raw || 'foreground' in raw || 'background' in raw)) {
+    if (typeof raw.join === 'string' && raw.join) set('defaultSeparator', raw.join);
+    if (typeof raw.foreground === 'string') setColor('overrideForegroundColor', raw.foreground, 'Global foreground');
+    if (typeof raw.background === 'string') setColor('overrideBackgroundColor', raw.background, 'Global background');
+    if (typeof raw.bold === 'boolean') set('globalBold', raw.bold);
+    if (typeof raw.inheritSeparatorColors === 'boolean') set('inheritSeparatorColors', raw.inheritSeparatorColors);
   } else {
-    if ('defaultSeparator' in raw && typeof raw.defaultSeparator === 'string') {
-      base.defaultSeparator = raw.defaultSeparator;
-      presentKeys.add('defaultSeparator');
-    }
-    if ('defaultPadding' in raw && typeof raw.defaultPadding === 'string') {
-      base.defaultPadding = raw.defaultPadding;
-      presentKeys.add('defaultPadding');
-    }
-    if (
-      raw.defaultPaddingSide === 'both' ||
-      raw.defaultPaddingSide === 'left' ||
-      raw.defaultPaddingSide === 'right'
-    ) {
-      base.defaultPaddingSide = raw.defaultPaddingSide;
-      presentKeys.add('defaultPaddingSide');
-    }
-    if (typeof raw.inheritSeparatorColors === 'boolean') {
-      base.inheritSeparatorColors = raw.inheritSeparatorColors;
-      presentKeys.add('inheritSeparatorColors');
-    }
-    if (typeof raw.globalBold === 'boolean') {
-      base.globalBold = raw.globalBold;
-      presentKeys.add('globalBold');
-    }
-    if (typeof raw.minimalistMode === 'boolean') {
-      base.minimalistMode = raw.minimalistMode;
-      presentKeys.add('minimalistMode');
-    }
-    if ('overrideForegroundColor' in raw) {
-      base.overrideForegroundColor = sanitizeColor(raw.overrideForegroundColor, 'Global foreground', warnings);
-      if (base.overrideForegroundColor) presentKeys.add('overrideForegroundColor');
-    }
-    if ('overrideBackgroundColor' in raw) {
-      base.overrideBackgroundColor = sanitizeColor(raw.overrideBackgroundColor, 'Global background', warnings);
-      if (base.overrideBackgroundColor) presentKeys.add('overrideBackgroundColor');
-    }
-    if (isPlainObject(raw.numberFormat)) {
-      const parsed = SettingsSchema.shape.numberFormat.safeParse(raw.numberFormat);
-      if (parsed.success && parsed.data) {
-        base.numberFormat = parsed.data;
-        presentKeys.add('numberFormat');
-      }
-    }
+    if (typeof raw.defaultSeparator === 'string') set('defaultSeparator', raw.defaultSeparator);
+    if (typeof raw.defaultPadding === 'string') set('defaultPadding', raw.defaultPadding);
+    if (raw.defaultPaddingSide === 'both' || raw.defaultPaddingSide === 'left' || raw.defaultPaddingSide === 'right') set('defaultPaddingSide', raw.defaultPaddingSide);
+    if (typeof raw.inheritSeparatorColors === 'boolean') set('inheritSeparatorColors', raw.inheritSeparatorColors);
+    if (typeof raw.globalBold === 'boolean') set('globalBold', raw.globalBold);
+    if (typeof raw.minimalistMode === 'boolean') set('minimalistMode', raw.minimalistMode);
+    if ('overrideForegroundColor' in raw) setColor('overrideForegroundColor', raw.overrideForegroundColor, 'Global foreground');
+    if ('overrideBackgroundColor' in raw) setColor('overrideBackgroundColor', raw.overrideBackgroundColor, 'Global background');
+    if (isPlain(raw.numberFormat)) { const nf = parseGlobalNumberFormat(raw.numberFormat); if (nf) set('numberFormat', nf); }
   }
 
-  if (raw.colorLevel === 0 || raw.colorLevel === 1 || raw.colorLevel === 2 || raw.colorLevel === 3) {
-    base.colorLevel = raw.colorLevel;
-    presentKeys.add('colorLevel');
-  }
-  if (typeof raw.gitCacheTtlSeconds === 'number' && raw.gitCacheTtlSeconds >= 0 && raw.gitCacheTtlSeconds <= 60) {
-    base.gitCacheTtlSeconds = raw.gitCacheTtlSeconds;
-    presentKeys.add('gitCacheTtlSeconds');
-  }
-  if (
-    typeof raw.customCommandCacheTtlSeconds === 'number' &&
-    raw.customCommandCacheTtlSeconds >= 0 &&
-    raw.customCommandCacheTtlSeconds <= 60
-  ) {
-    base.customCommandCacheTtlSeconds = raw.customCommandCacheTtlSeconds;
-    presentKeys.add('customCommandCacheTtlSeconds');
-  }
+  if (raw.colorLevel === 0 || raw.colorLevel === 1 || raw.colorLevel === 2 || raw.colorLevel === 3) set('colorLevel', raw.colorLevel);
+  if (typeof raw.gitCacheTtlSeconds === 'number' && raw.gitCacheTtlSeconds >= 0 && raw.gitCacheTtlSeconds <= 60) set('gitCacheTtlSeconds', raw.gitCacheTtlSeconds);
+  if (typeof raw.customCommandCacheTtlSeconds === 'number' && raw.customCommandCacheTtlSeconds >= 0 && raw.customCommandCacheTtlSeconds <= 60) set('customCommandCacheTtlSeconds', raw.customCommandCacheTtlSeconds);
 
-  if (isPlainObject(raw.powerline)) {
+  if (isPlain(raw.powerline)) {
     const p = raw.powerline;
-    presentKeys.add('powerline');
+    keys.add('powerline');
     base.powerline.enabled = p.enabled === true;
-    if (Array.isArray(p.separators) && p.separators.length > 0) {
-      base.powerline.separators = p.separators.map((s) => String(s));
-    }
-    if (Array.isArray(p.separatorInvertBackground)) {
-      base.powerline.separatorInvertBackground = p.separatorInvertBackground.map(Boolean);
-    }
-    if (Array.isArray(p.startCaps)) {
-      base.powerline.startCaps = p.startCaps.map((s) => String(s));
-    }
-    if (Array.isArray(p.endCaps)) {
-      base.powerline.endCaps = p.endCaps.map((s) => String(s));
-    }
+    if (Array.isArray(p.separators) && p.separators.length) base.powerline.separators = p.separators.map(String);
+    if (Array.isArray(p.separatorInvertBackground)) base.powerline.separatorInvertBackground = p.separatorInvertBackground.map(Boolean);
+    if (Array.isArray(p.startCaps)) base.powerline.startCaps = p.startCaps.map(String);
+    if (Array.isArray(p.endCaps)) base.powerline.endCaps = p.endCaps.map(String);
     if (typeof p.autoAlign === 'boolean') base.powerline.autoAlign = p.autoAlign;
-    if (typeof p.continueThemeAcrossLines === 'boolean') {
-      base.powerline.continueThemeAcrossLines = p.continueThemeAcrossLines;
-    }
+    if (typeof p.continueThemeAcrossLines === 'boolean') base.powerline.continueThemeAcrossLines = p.continueThemeAcrossLines;
     if (typeof p.theme === 'string') {
-      if (Object.hasOwn(POWERLINE_THEMES, p.theme)) {
-        base.powerline.theme = p.theme;
-      } else {
-        warnings.push(`Powerline theme "${p.theme}" not found; falling back to nord-aurora`);
-        base.powerline.theme = 'nord-aurora';
-      }
-    } else if (base.powerline.enabled) {
-      base.powerline.theme = 'nord-aurora';
-    }
+      if (Object.hasOwn(POWERLINE_THEMES, p.theme)) base.powerline.theme = p.theme;
+      else { warnings.push(`Powerline theme "${p.theme}" not found; falling back to nord-aurora`); base.powerline.theme = 'nord-aurora'; }
+    } else if (base.powerline.enabled) base.powerline.theme = 'nord-aurora';
   }
 
   base.lines = raw.lines.map((line, row) => {
-    if (!Array.isArray(line)) {
-      throw new Error(`Line ${row + 1} must be an array.`);
-    }
+    if (!Array.isArray(line)) throw new Error(`Line ${row + 1} must be an array.`);
     const items: WidgetItem[] = [];
-    line.forEach((rawItem, col) => {
-      if (!isPlainObject(rawItem) || typeof rawItem.type !== 'string') {
-        throw new Error(`Line ${row + 1}, item ${col + 1} is missing a type field.`);
-      }
-      const where = `Line ${row + 1}, item ${col + 1} (${rawItem.type})`;
-      const resolvedType = resolveWidgetType(rawItem.type);
-      if (!isKnownWidgetType(resolvedType)) {
-        warnings.push(`${where} has no matching Antigravity widget; skipped`);
-        return;
-      }
+    line.forEach((ri, col) => {
+      if (!isPlain(ri) || typeof ri.type !== 'string') throw new Error(`Line ${row + 1}, item ${col + 1} is missing a type field.`);
+      const where = `Line ${row + 1}, item ${col + 1} (${ri.type})`, resolved = resolveWidgetType(ri.type);
+      if (!isKnownWidgetType(resolved)) { warnings.push(`${where} has no matching Antigravity widget; skipped`); return; }
       kept.push(where);
-
-      const item: WidgetItem = {
-        id: typeof rawItem.id === 'string' && rawItem.id ? rawItem.id : generateGuid(),
-        type: resolvedType,
-      };
-      if (typeof rawItem.character === 'string') item.character = rawItem.character;
-      if (typeof rawItem.customText === 'string') item.customText = rawItem.customText;
-      if (typeof rawItem.customSymbol === 'string') item.customSymbol = rawItem.customSymbol;
-      if (typeof rawItem.commandPath === 'string') item.commandPath = rawItem.commandPath;
-      if (typeof rawItem.bold === 'boolean') item.bold = rawItem.bold;
-      if (typeof rawItem.rawValue === 'boolean') item.rawValue = rawItem.rawValue;
-      if (typeof rawItem.preserveColors === 'boolean') item.preserveColors = rawItem.preserveColors;
-      if (typeof rawItem.excludeFromAutoAlign === 'boolean') {
-        item.excludeFromAutoAlign = rawItem.excludeFromAutoAlign;
-      }
-      if (rawItem.dim === true || rawItem.dim === false || rawItem.dim === 'parens') {
-        item.dim = rawItem.dim;
-      }
-      if (rawItem.merge === true || rawItem.merge === false || rawItem.merge === 'no-padding') {
-        item.merge = rawItem.merge;
-      }
-      if (typeof rawItem.maxWidth === 'number' && Number.isInteger(rawItem.maxWidth) && rawItem.maxWidth > 0) {
-        item.maxWidth = rawItem.maxWidth;
-      }
-      if (typeof rawItem.timeout === 'number' && Number.isInteger(rawItem.timeout) && rawItem.timeout > 0) {
-        item.timeout = rawItem.timeout;
-      }
-      if (typeof rawItem.color === 'string') {
-        item.color = sanitizeColor(rawItem.color, where, warnings);
-      }
-      if (typeof rawItem.backgroundColor === 'string') {
-        item.backgroundColor = sanitizeColor(rawItem.backgroundColor, where, warnings);
-      }
-      if (isPlainObject(rawItem.numberFormat)) {
-        const nf = SettingsSchema.shape.numberFormat.unwrap().shape.token.unwrap().safeParse(rawItem.numberFormat);
-        if (nf.success) item.numberFormat = nf.data;
-      }
-      if (isPlainObject(rawItem.metadata)) {
+      const item: WidgetItem = { id: typeof ri.id === 'string' && ri.id ? ri.id : randomUUID(), type: resolved };
+      if (typeof ri.character === 'string') item.character = ri.character;
+      if (typeof ri.customText === 'string') item.customText = ri.customText;
+      if (typeof ri.customSymbol === 'string') item.customSymbol = ri.customSymbol;
+      if (typeof ri.commandPath === 'string') item.commandPath = ri.commandPath;
+      if (typeof ri.bold === 'boolean') item.bold = ri.bold;
+      if (typeof ri.rawValue === 'boolean') item.rawValue = ri.rawValue;
+      if (typeof ri.preserveColors === 'boolean') item.preserveColors = ri.preserveColors;
+      if (typeof ri.excludeFromAutoAlign === 'boolean') item.excludeFromAutoAlign = ri.excludeFromAutoAlign;
+      if (typeof ri.dim === 'boolean' || ri.dim === 'parens') item.dim = ri.dim;
+      if (typeof ri.merge === 'boolean' || ri.merge === 'no-padding') item.merge = ri.merge;
+      if (typeof ri.maxWidth === 'number' && Number.isInteger(ri.maxWidth) && ri.maxWidth > 0) item.maxWidth = ri.maxWidth;
+      if (typeof ri.timeout === 'number' && Number.isInteger(ri.timeout) && ri.timeout > 0) item.timeout = ri.timeout;
+      if (typeof ri.color === 'string') item.color = sanitizeColor(ri.color, where, warnings);
+      if (typeof ri.backgroundColor === 'string') item.backgroundColor = sanitizeColor(ri.backgroundColor, where, warnings);
+      if (isPlain(ri.numberFormat)) { const nf = parseNumberFormat(ri.numberFormat); if (nf) item.numberFormat = nf; }
+      if (isPlain(ri.metadata)) {
         const meta: Record<string, string> = {};
-        for (const [k, v] of Object.entries(rawItem.metadata)) {
-          if (typeof v === 'string') meta[k] = v;
-        }
-        if (Object.keys(meta).length > 0) item.metadata = meta;
+        for (const [k, v] of Object.entries(ri.metadata)) if (typeof v === 'string') meta[k] = v;
+        if (Object.keys(meta).length) item.metadata = meta;
       }
       items.push(item);
     });
@@ -300,34 +140,23 @@ export function importConfigObject(raw: unknown): ImportResult {
   });
 
   base.version = CURRENT_VERSION;
-  return {
-    settings: SettingsSchema.parse(base),
-    kept,
-    warnings: [...new Set(warnings)],
-    presentKeys: [...presentKeys],
-  };
+  return { settings: SettingsSchema.parse(base), kept, warnings: [...new Set(warnings)], presentKeys: [...keys] };
 }
 
 export function loadSettings(): Settings {
   const file = getConfigPath();
   lastConfigLoadError = null;
-  if (!fs.existsSync(file)) {
-    return cloneSettings(DEFAULT_SETTINGS);
-  }
+  if (!fs.existsSync(file)) return cloneSettings(DEFAULT_SETTINGS);
   try {
     const raw = readJsonFile(file);
-    if (isPlainObject(raw) && raw.version === CURRENT_VERSION) {
+    if (isPlain(raw) && raw.version === CURRENT_VERSION) {
       const parsed = SettingsSchema.safeParse(raw);
       if (parsed.success) {
-        // Resolve legacy aliases transparently
-        parsed.data.lines = parsed.data.lines.map((line) =>
-          line.map((item) => ({ ...item, type: resolveWidgetType(item.type) })),
-        );
+        for (const line of parsed.data.lines) for (const item of line) item.type = resolveWidgetType(item.type);
         return parsed.data;
       }
     }
-    const migrated = importConfigObject(raw);
-    return migrated.settings;
+    return importConfigObject(raw).settings;
   } catch (err) {
     lastConfigLoadError = err instanceof Error ? err.message : String(err);
     return cloneSettings(DEFAULT_SETTINGS);
@@ -335,41 +164,27 @@ export function loadSettings(): Settings {
 }
 
 export function saveSettings(settings: Settings): void {
-  const validated = SettingsSchema.parse({ ...settings, version: CURRENT_VERSION });
-  writeAtomicJson(getConfigPath(), validated);
+  writeAtomicJson(getConfigPath(), SettingsSchema.parse({ ...settings, version: CURRENT_VERSION }));
   lastConfigLoadError = null;
 }
 
-export function validateImportFile(filePath: string): ImportResult {
-  const resolved = path.resolve(filePath.replace(/^~(?=[/\\])/, os.homedir()));
-  const raw = readJsonFile(resolved);
-  return importConfigObject(raw);
-}
+export const validateImportFile = (filePath: string): ImportResult =>
+  importConfigObject(readJsonFile(path.resolve(expandTilde(filePath))));
 
-export function applyImport(
-  current: Settings,
-  imported: Settings,
-  mode: 'replace' | 'merge',
-  presentKeys: readonly (keyof Settings)[],
-): Settings {
-  if (mode === 'replace') {
-    return cloneSettings(imported);
-  }
-  const merged = cloneSettings(current);
+export function applyImport(current: Settings, imported: Settings, mode: 'replace' | 'merge', presentKeys: readonly (keyof Settings)[]): Settings {
+  if (mode === 'replace') return cloneSettings(imported);
+  const merged = cloneSettings(current), src = cloneSettings(imported);
   for (const key of presentKeys) {
     if (key === 'lines') {
-      merged.lines = [...merged.lines.filter((l) => l.length > 0), ...imported.lines.filter((l) => l.length > 0)];
+      merged.lines = [...merged.lines.filter((l) => l.length > 0), ...src.lines.filter((l) => l.length > 0)];
       if (merged.lines.length === 0) merged.lines = [[]];
-    } else {
-      (merged as Record<string, unknown>)[key] = cloneSettings(imported)[key];
-    }
+    } else (merged as unknown as Record<string, unknown>)[key] = src[key];
   }
   return SettingsSchema.parse(merged);
 }
 
 export function exportConfig(filePath: string, settings: Settings): string {
-  const resolved = path.resolve(filePath.replace(/^~(?=[/\\])/, os.homedir()));
-  const validated = SettingsSchema.parse({ ...settings, version: CURRENT_VERSION });
-  writeAtomicJson(resolved, validated);
+  const resolved = path.resolve(expandTilde(filePath));
+  writeAtomicJson(resolved, SettingsSchema.parse({ ...settings, version: CURRENT_VERSION }));
   return resolved;
 }
