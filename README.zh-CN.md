@@ -24,24 +24,23 @@
 
 ## 安装指南
 
-### 方式一：直接从 GitHub 安装（推荐）
-
-`package.json` 已配置 `prepare` 构建脚本，使用 `npm` 安装时会自动打包生成 `dist/` 目录：
+### 方式一：通过 npm 安装（推荐）
 
 ```sh
-npm install -g github:NanoBoom/agy-statusline
+npm install -g @nanoboom/agy-statusline
 ```
 
-也可以使用完整的 HTTPS Git 地址安装：
+也可以直接通过 `npx` 运行：
 
 ```sh
-npm install -g git+https://github.com/NanoBoom/agy-statusline.git
+npx @nanoboom/agy-statusline
 ```
 
-后续如需更新，重新执行上述命令即可；如需全局卸载：
+后续升级或卸载：
 
 ```sh
-npm uninstall -g agy-statusline
+npm update -g @nanoboom/agy-statusline
+npm uninstall -g @nanoboom/agy-statusline
 ```
 
 ### 方式二：克隆源码本地构建安装

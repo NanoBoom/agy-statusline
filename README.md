@@ -24,24 +24,23 @@ A customizable status line formatter and interactive React/Ink TUI editor for **
 
 ## Installation
 
-### Option 1: Install directly from GitHub (Recommended)
-
-`package.json` includes a `prepare` build script, so `npm` automatically bundles `dist/` during installation:
+### Option 1: Install from npm (Recommended)
 
 ```sh
-npm install -g github:NanoBoom/agy-statusline
+npm install -g @nanoboom/agy-statusline
 ```
 
-Or using the full HTTPS Git URL:
+Or try it without a global install using `npx`:
 
 ```sh
-npm install -g git+https://github.com/NanoBoom/agy-statusline.git
+npx @nanoboom/agy-statusline
 ```
 
-To upgrade later, re-run the same command. To uninstall the global package:
+To upgrade or uninstall later:
 
 ```sh
-npm uninstall -g agy-statusline
+npm update -g @nanoboom/agy-statusline
+npm uninstall -g @nanoboom/agy-statusline
 ```
 
 ### Option 2: Clone and install from source

@@ -60,7 +60,7 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
 
   it('supports preview, install, uninstall, import --apply, export, --version, and --help', () => {
     const dir = tmpDir();
-    expect(runCli(dir, ['--version']).trim()).toBe('1.0.0');
+    expect(runCli(dir, ['--version']).trim()).toBe('1.0.1');
     expect(runCli(dir, ['--help'])).toContain('agy-statusline');
 
     const prev = runCli(dir, ['preview', '90']);
@@ -222,7 +222,7 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
     );
   });
 
-  it('renders session-clock from conversation_id transcript lookup and stateful cache fallback', async () => {
+  it('renders session-clock from active transcript turns and active-only stateful tracking (pauses when idle)', async () => {
     const dir = tmpDir();
     fs.writeFileSync(
       path.join(dir, 'plugin.json'),
@@ -233,38 +233,61 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
     );
 
     // 1. Existing transcript at <AGY_STATUSLINE_SETTINGS dir>/brain/<id>/.system_generated/logs/transcript.jsonl
+    //    Active turns total 2m 5s even though session started hours ago and is currently idle.
     const convWithTranscript = 'e2e-clock-transcript';
     const logsDir = path.join(dir, 'brain', convWithTranscript, '.system_generated', 'logs');
     fs.mkdirSync(logsDir, { recursive: true });
-    const startedAt = new Date(Date.now() - 125_000).toISOString();
     fs.writeFileSync(
       path.join(logsDir, 'transcript.jsonl'),
-      `${JSON.stringify({ step_index: 0, created_at: startedAt })}\n`,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-08T05:00:00Z' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:00Z', tool_calls: [{ name: 'read_file' }] }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-12-08T05:01:00Z' }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:01:05Z' }),
+        // 2-hour idle gap
+        JSON.stringify({ step_index: 4, type: 'USER_INPUT', created_at: '2026-12-08T07:01:05Z' }),
+        JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T07:01:05Z', tool_calls: [{ name: 'edit_file' }] }),
+        JSON.stringify({ step_index: 6, type: 'GENERIC', created_at: '2026-12-08T07:02:05Z' }),
+      ].join('\n') + '\n',
     );
 
     const transcriptOut = runCli(
       dir,
       ['render'],
-      JSON.stringify({ conversation_id: convWithTranscript }),
+      JSON.stringify({ conversation_id: convWithTranscript, agent_state: 'idle' }),
     ).trim();
-    expect(transcriptOut).toMatch(/^⏱ 2m (5|6|7)s$/);
+    expect(transcriptOut).toBe('⏱ 2m 5s');
 
-    // 2. Brand-new conversation_id without transcript file falls back to stateful clock cache
+    // 2. Brand-new conversation_id stays at 0s while idle, ticks while working, and freezes on idle
     const convFresh = 'e2e-clock-fresh';
-    const firstOut = runCli(
-      dir,
-      ['render'],
-      JSON.stringify({ conversation_id: convFresh }),
-    ).trim();
-    expect(firstOut).toBe('⏱ 0s');
-
+    expect(
+      runCli(dir, ['render'], JSON.stringify({ conversation_id: convFresh, agent_state: 'idle' })).trim(),
+    ).toBe('⏱ 0s');
     await new Promise((r) => setTimeout(r, 1100));
-    const secondOut = runCli(
+    expect(
+      runCli(dir, ['render'], JSON.stringify({ conversation_id: convFresh, agent_state: 'idle' })).trim(),
+    ).toBe('⏱ 0s');
+
+    // Enter working -> wait >1s -> transition to idle => advances to >=1s
+    expect(
+      runCli(dir, ['render'], JSON.stringify({ conversation_id: convFresh, agent_state: 'working' })).trim(),
+    ).toBe('⏱ 0s');
+    await new Promise((r) => setTimeout(r, 1100));
+    const afterWorkOut = runCli(
       dir,
       ['render'],
-      JSON.stringify({ conversation_id: convFresh }),
+      JSON.stringify({ conversation_id: convFresh, agent_state: 'idle' }),
     ).trim();
-    expect(secondOut).toMatch(/^⏱ [1-9]\d*s$/);
+    expect(afterWorkOut).toMatch(/^⏱ [1-9]\d*s$/);
+
+    // Stay idle for >1s -> must remain frozen at the exact same reading
+    await new Promise((r) => setTimeout(r, 1100));
+    const afterIdleOut = runCli(
+      dir,
+      ['render'],
+      JSON.stringify({ conversation_id: convFresh, agent_state: 'idle' }),
+    ).trim();
+    expect(afterIdleOut).toBe(afterWorkOut);
   });
 
   it('renders session-clock, session-cost-rate, input-speed, output-speed, and total-speed together via built CLI', async () => {
@@ -292,13 +315,21 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
     const convId = 'e2e-all-5-widgets';
     const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs');
     fs.mkdirSync(logsDir, { recursive: true });
-    const startedAt = new Date(Date.now() - 1_800_000).toISOString();
+    // 3 turns of 10m active each (30m active total) with 1h idle gaps; last turn has 5s PLANNER_RESPONSE -> GENERIC for speed
     fs.writeFileSync(
       path.join(logsDir, 'transcript.jsonl'),
       [
-        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: startedAt }),
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-08T01:00:00Z' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T01:00:00Z', tool_calls: [{ name: 'a' }] }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-12-08T01:10:00Z' }),
+        JSON.stringify({ step_index: 3, type: 'USER_INPUT', created_at: '2026-12-08T03:00:00Z' }),
+        JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T03:00:00Z', tool_calls: [{ name: 'b' }] }),
+        JSON.stringify({ step_index: 5, type: 'GENERIC', created_at: '2026-12-08T03:10:00Z' }),
+        JSON.stringify({ step_index: 6, type: 'USER_INPUT', created_at: '2026-12-08T04:50:05Z' }),
+        JSON.stringify({ step_index: 7, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T04:50:05Z', tool_calls: [{ name: 'c' }] }),
+        JSON.stringify({ step_index: 8, type: 'GENERIC', created_at: '2026-12-08T05:00:00Z' }),
         JSON.stringify({
-          step_index: 1,
+          step_index: 9,
           type: 'PLANNER_RESPONSE',
           created_at: '2026-12-08T05:00:00Z',
           input_tokens: 1500,
@@ -306,7 +337,7 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
           output_tokens: 500,
         }),
         JSON.stringify({
-          step_index: 2,
+          step_index: 10,
           type: 'GENERIC',
           created_at: '2026-12-08T05:00:05Z',
         }),
@@ -324,9 +355,7 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
         context_window: { total_input_tokens: 2000, total_output_tokens: 500 },
       }),
     ).trim();
-    expect(outOmitted).toMatch(
-      /^⏱ 30m \d+s \| \$2\.00\/hr \| In: 400 tok\/s \| Out: 100 tok\/s \| Speed: 500 tok\/s$/,
-    );
+    expect(outOmitted).toBe('⏱ 30m 0s | $2.00/hr | In: 400 tok/s | Out: 100 tok/s | Speed: 500 tok/s');
 
     // 2. Mismatched transcript_path (missing .system_generated/logs/)
     const outMismatched = runCli(
@@ -340,11 +369,9 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
         context_window: { total_input_tokens: 2000, total_output_tokens: 500 },
       }),
     ).trim();
-    expect(outMismatched).toMatch(
-      /^⏱ 30m \d+s \| \$2\.00\/hr \| In: 400 tok\/s \| Out: 100 tok\/s \| Speed: 500 tok\/s$/,
-    );
+    expect(outMismatched).toBe('⏱ 30m 0s | $2.00/hr | In: 400 tok/s | Out: 100 tok/s | Speed: 500 tok/s');
 
-    // 3. Brand-new conversation_id without transcript file yet: clock starts at 0s and advances; rate/speeds show placeholders
+    // 3. Brand-new conversation_id without transcript file yet: stays at 0s while idle, advances while working
     const freshConv = 'e2e-all-5-fresh';
     const freshFirst = runCli(
       dir,
@@ -357,6 +384,15 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
     ).trim();
     expect(freshFirst).toBe('⏱ 0s | $--/hr | In: -- tok/s | Out: -- tok/s | Speed: -- tok/s');
 
+    runCli(
+      dir,
+      ['render'],
+      JSON.stringify({
+        conversation_id: freshConv,
+        agent_state: 'working',
+        cost: { total_usd: 1 },
+      }),
+    );
     await new Promise((r) => setTimeout(r, 1100));
     const freshSecond = runCli(
       dir,

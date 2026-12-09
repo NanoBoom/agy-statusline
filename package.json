@@ -1,7 +1,22 @@
 {
-  "name": "agy-statusline",
-  "version": "1.0.0",
+  "name": "@nanoboom/agy-statusline",
+  "version": "1.0.1",
   "description": "A highly customizable status line formatter and interactive TUI editor for Antigravity CLI",
+  "license": "MIT",
+  "author": "NanoBoom",
+  "keywords": [
+    "antigravity",
+    "agy",
+    "statusline",
+    "status-line",
+    "cli",
+    "tui",
+    "powerline",
+    "ink"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/agy-statusline.js",
   "bin": {
@@ -10,6 +25,7 @@
   "files": [
     "bin",
     "dist",
+    "LICENSE",
     "README.md",
     "README.zh-CN.md",
     "THIRD-PARTY-NOTICES"
@@ -27,7 +43,6 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "prepare": "npm run build",
     "dev": "node scripts/build.mjs && node bin/agy-statusline.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

@@ -371,7 +371,7 @@ export const CORE_WIDGET_SPECS: WidgetSpec[] = [
     },
   },
   {
-    type: 'session-clock', name: 'Session Clock', desc: 'Elapsed time since session started', cat: 'Session', color: 'yellow', raw: true, label: '⏱ ',
+    type: 'session-clock', name: 'Session Clock', desc: 'Active agent running duration in this session', cat: 'Session', color: 'yellow', raw: true, label: '⏱ ',
     render(item, ctx) {
       const ms = ctx.isPreview ? (PREVIEW_DATA.cost?.total_duration_ms ?? 1512000) : (ctx.sessionDurationMs ?? getSessionDurationMs(ctx.data));
       return formatRawOrLabeledValue(item, '⏱ ', fin(ms) ? formatDurationMs(ms) : PLACEHOLDER_VALUE);

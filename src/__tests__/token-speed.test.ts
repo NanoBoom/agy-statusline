@@ -12,7 +12,9 @@ import {
   getLatestPlannerStartMs,
   getLatestTranscriptEffort,
   getSessionDurationMs,
+  getTranscriptActiveDurationMs,
   getTranscriptTokenSpeeds,
+  isAgentActive,
   resolveThinkingEffort,
   resolveTranscriptPath,
 } from '../utils/transcript';
@@ -34,50 +36,75 @@ afterEach(() => {
 });
 
 describe('getSessionDurationMs & transcript tail parsing', () => {
-  it('parses Antigravity created_at and legacy timestamp fields', () => {
+  it('computes active turn duration from Antigravity created_at and legacy timestamp fields without counting idle gaps', () => {
     const dir = makeTmpDir();
     const t1 = path.join(dir, 't1.jsonl');
     const t2 = path.join(dir, 't2.jsonl');
-    const startedAt = new Date(Date.now() - 45_000).toISOString();
 
-    fs.writeFileSync(t1, `${JSON.stringify({ step_index: 0, created_at: startedAt })}\n`);
-    fs.writeFileSync(t2, `${JSON.stringify({ step_index: 0, timestamp: startedAt })}\n`);
+    // Turn 1: 15s active, then 2 hours idle, then Turn 2: 30s active -> total 45s (even hours later)
+    fs.writeFileSync(
+      t1,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-08T05:00:00Z' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:00Z', tool_calls: [{ name: 'read_file' }] }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-12-08T05:00:10Z' }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:15Z' }),
+        JSON.stringify({ step_index: 4, type: 'USER_INPUT', created_at: '2026-12-08T07:00:15Z' }),
+        JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T07:00:15Z', tool_calls: [{ name: 'edit_file' }] }),
+        JSON.stringify({ step_index: 6, type: 'GENERIC', created_at: '2026-12-08T07:00:40Z' }),
+        JSON.stringify({ step_index: 7, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T07:00:45Z' }),
+      ].join('\n') + '\n',
+    );
+    fs.writeFileSync(
+      t2,
+      [
+        JSON.stringify({ step_index: 0, timestamp: '2026-12-08T05:00:00Z' }),
+        JSON.stringify({ step_index: 1, timestamp: '2026-12-08T05:00:45Z' }),
+      ].join('\n') + '\n',
+    );
 
-    const d1 = getSessionDurationMs({ transcript_path: t1 });
-    const d2 = getSessionDurationMs({ transcript_path: t2 });
-    expect(d1).not.toBeNull();
-    expect(d2).not.toBeNull();
-    expect(d1!).toBeGreaterThanOrEqual(44_000);
-    expect(d1!).toBeLessThan(60_000);
-    expect(d2!).toBeGreaterThanOrEqual(44_000);
-    expect(d2!).toBeLessThan(60_000);
+    const later = Date.parse('2026-12-08T12:00:00Z');
+    expect(getSessionDurationMs({ transcript_path: t1 }, { now: later })).toBe(45_000);
+    expect(getSessionDurationMs({ transcript_path: t2 }, { now: later })).toBe(45_000);
   });
 
-  it('extracts created_at when line 1 exceeds 8 KB and falls back to birthtime on unparseable line 1', () => {
+  it('parses lines >8 KB, excludes post-reply SYSTEM_MESSAGE & >10m stalls, and returns null on timestamp-less files', () => {
     const dir = makeTmpDir();
     const longFile = path.join(dir, 'long.jsonl');
-    const startedAt = new Date(Date.now() - 90_000).toISOString();
     const longLine = JSON.stringify({
       step_index: 0,
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
-      created_at: startedAt,
+      created_at: '2026-12-08T05:00:00Z',
       content: 'x'.repeat(12_000),
     });
     expect(Buffer.byteLength(longLine, 'utf8')).toBeGreaterThan(8192);
-    fs.writeFileSync(longFile, `${longLine}\n`);
+    fs.writeFileSync(
+      longFile,
+      [
+        longLine,
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:05Z', tool_calls: [{ name: 'read_file' }] }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-12-08T05:00:25Z' }),
+        // Final planner reply (no tool_calls) at +30s
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:30Z' }),
+        // 6-minute wait before background SYSTEM_MESSAGE -> excluded as idle
+        JSON.stringify({ step_index: 4, type: 'SYSTEM_MESSAGE', created_at: '2026-12-08T05:06:30Z' }),
+        JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:06:30Z', tool_calls: [{ name: 'run_command' }] }),
+        // 15-minute intra-turn stall (> 10m MAX_ACTIVE_GAP_MS) -> excluded
+        JSON.stringify({ step_index: 6, type: 'GENERIC', created_at: '2026-12-08T05:21:30Z' }),
+        JSON.stringify({ step_index: 7, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:21:40Z' }),
+      ].join('\n') + '\n',
+    );
 
-    const dLong = getSessionDurationMs({ transcript_path: longFile });
-    expect(dLong).not.toBeNull();
-    expect(dLong!).toBeGreaterThanOrEqual(89_000);
-    expect(dLong!).toBeLessThan(110_000);
+    const later = Date.parse('2026-12-08T09:00:00Z');
+    // Turn 1: 30s + final segment: 10s = 40s
+    expect(getTranscriptActiveDurationMs(longFile, later)).toBe(40_000);
+    expect(getSessionDurationMs({ transcript_path: longFile }, { now: later })).toBe(40_000);
 
     const corruptFile = path.join(dir, 'corrupt.jsonl');
     fs.writeFileSync(corruptFile, 'not-json-without-timestamp\n');
-    const dCorrupt = getSessionDurationMs({ transcript_path: corruptFile });
-    expect(dCorrupt).not.toBeNull();
-    expect(dCorrupt!).toBeGreaterThanOrEqual(0);
-    expect(dCorrupt!).toBeLessThan(10_000);
+    expect(getTranscriptActiveDurationMs(corruptFile, later)).toBeNull();
+    expect(getSessionDurationMs({ transcript_path: corruptFile }, { now: later })).toBeNull();
   });
 
   it('computes speeds from PLANNER_RESPONSE -> GENERIC while skipping PLANNER_RESPONSE -> USER_INPUT', () => {
@@ -604,18 +631,21 @@ describe('transcript & widget fallback regressions', () => {
     expect(speeds!.inputTps).toBeCloseTo(250, 3);
   });
 
-  it('ignores escaped \\"timestamp\\" inside truncated content when created_at appears later', () => {
+  it('ignores escaped \\"timestamp\\" inside content and computes real turn duration', () => {
     const dir = makeTmpDir();
     const transcript = path.join(dir, 'escaped.jsonl');
-    const realStart = new Date(Date.now() - 30_000).toISOString();
     const content = `discussed \\"timestamp\\": \\"2020-01-01T00:00:00Z\\" ${'z'.repeat(9000)}`;
-    const line = `{"step_index":0,"content":"${content}","created_at":"${realStart}"}`;
-    fs.writeFileSync(transcript, `${line}\n`);
+    const lines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content, created_at: '2026-12-08T05:00:00Z' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:12Z' }),
+    ];
+    fs.writeFileSync(transcript, `${lines.join('\n')}\n`);
 
-    const dur = getSessionDurationMs({ transcript_path: transcript });
-    expect(dur).not.toBeNull();
-    // Should fall back to birthtimeMs (<10s) rather than matching 2020-01-01 inside escaped content
-    expect(dur!).toBeLessThan(15_000);
+    const dur = getSessionDurationMs(
+      { transcript_path: transcript },
+      { now: Date.parse('2026-12-08T09:00:00Z') },
+    );
+    expect(dur).toBe(12_000);
   });
 
   it('does not fall back to decaying wall-clock duration when tokenSpeed is explicitly provided', () => {
@@ -662,17 +692,22 @@ describe('transcript & widget fallback regressions', () => {
 
   it('resolves Antigravity CLI transcript paths from conversation_id and legacy/mismatched transcript_path', () => {
     const dir = makeTmpDir();
+    const cacheDir = path.join(dir, 'clock-cache');
     const convId = 'conv-resolve-1';
     const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs');
     fs.mkdirSync(logsDir, { recursive: true });
     const realTranscript = path.join(logsDir, 'transcript.jsonl');
-    const now = Date.now();
-    const startedAt = new Date(now - 125_000).toISOString();
-    fs.writeFileSync(realTranscript, `${JSON.stringify({ step_index: 0, created_at: startedAt })}\n`);
+    const now = Date.parse('2026-12-08T08:00:00Z');
+    const transcriptLines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-08T05:00:00Z' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:00Z', tool_calls: [{ name: 'read_file' }] }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-12-08T05:02:05Z' }),
+    ].join('\n') + '\n';
+    fs.writeFileSync(realTranscript, transcriptLines);
 
-    // 1. Omitted transcript_path: resolves via conversation_id + baseDirs
+    // 1. Omitted transcript_path: resolves via conversation_id + baseDirs and seeds active duration (125s, not 3h idle)
     expect(resolveTranscriptPath({ conversation_id: convId }, [dir])).toBe(realTranscript);
-    const durFromConv = getSessionDurationMs({ conversation_id: convId }, { now, baseDirs: [dir] });
+    const durFromConv = getSessionDurationMs({ conversation_id: convId, agent_state: 'idle' }, { now, baseDirs: [dir], cacheDir });
     expect(durFromConv).toBe(125_000);
 
     // 2. transcript_path missing .system_generated/logs/ segment
@@ -684,30 +719,50 @@ describe('transcript & widget fallback regressions', () => {
     const cliLogsDir = path.join(geminiRoot, 'antigravity-cli', 'brain', convId, '.system_generated', 'logs');
     fs.mkdirSync(cliLogsDir, { recursive: true });
     const cliTranscript = path.join(cliLogsDir, 'transcript.jsonl');
-    fs.writeFileSync(cliTranscript, `${JSON.stringify({ step_index: 0, created_at: startedAt })}\n`);
+    fs.writeFileSync(cliTranscript, transcriptLines);
     const legacyTranscriptPath = path.join(geminiRoot, 'antigravity', 'brain', convId, 'transcript.jsonl');
     expect(resolveTranscriptPath({ transcript_path: legacyTranscriptPath }, [])).toBe(cliTranscript);
 
-    // 4. Prefers resolved transcript duration over cost.total_duration_ms: 0,
+    // 4. Prefers resolved transcript active duration over cost.total_duration_ms: 0,
+    //    prefers cost.total_api_duration_ms over cost.total_duration_ms,
     //    and returns 0 when cost.total_duration_ms: 0 has no transcript
     expect(
       getSessionDurationMs(
-        { conversation_id: convId, cost: { total_duration_ms: 0 } },
-        { now, baseDirs: [dir] },
+        { conversation_id: convId, agent_state: 'idle', cost: { total_duration_ms: 0 } },
+        { now, baseDirs: [dir], cacheDir },
       ),
     ).toBe(125_000);
     expect(
       getSessionDurationMs(
-        { conversation_id: 'missing-conv', cost: { total_duration_ms: 0 } },
-        { now, baseDirs: [dir], cacheDir: path.join(dir, 'clock-cache') },
+        { conversation_id: convId, cost: { total_duration_ms: 3_600_000, total_api_duration_ms: 90_000 } },
+        { now, baseDirs: [dir], cacheDir },
+      ),
+    ).toBe(90_000);
+    expect(
+      getSessionDurationMs(
+        { conversation_id: 'missing-conv', agent_state: 'idle', cost: { total_duration_ms: 0 } },
+        { now, baseDirs: [dir], cacheDir },
       ),
     ).toBe(0);
   });
 
-  it('uses stateful session-clock cache fallback for conversation_id without transcript and returns null for empty payloads', () => {
+  it('tracks active agent runtime only (pauses during idle/reviewing/confirmation, resumes across turns, drops stale gaps and v1 cache)', () => {
     const dir = makeTmpDir();
     const cacheDir = path.join(dir, 'clock-cache');
     const t0 = 1_700_000_000_000;
+
+    // isAgentActive classification
+    expect(isAgentActive({ agent_state: 'working' })).toBe(true);
+    expect(isAgentActive({ agent_state: 'thinking' })).toBe(true);
+    expect(isAgentActive({ agent_state: 'tool_use' })).toBe(true);
+    expect(isAgentActive({ agent_state: 'tool' })).toBe(true);
+    expect(isAgentActive({ agent_state: 'tool_use', tool_confirmation_pending: true })).toBe(false);
+    expect(isAgentActive({ agent_state: 'idle' })).toBe(false);
+    expect(isAgentActive({ agent_state: 'reviewing' })).toBe(false);
+    expect(isAgentActive({ agent_state: 'initializing' })).toBe(false);
+    expect(isAgentActive({ agent_state: 'authenticating' })).toBe(false);
+    expect(isAgentActive({ agent_state: 'error' })).toBe(false);
+    expect(isAgentActive({})).toBe(false);
 
     // Empty payload or non-existent transcript_path without session id stays null
     expect(getSessionDurationMs({}, { now: t0, cacheDir, baseDirs: [dir] })).toBeNull();
@@ -718,19 +773,62 @@ describe('transcript & widget fallback regressions', () => {
       ),
     ).toBeNull();
 
-    // First tick for a new conversation_id seeds cache and returns 0
-    expect(
-      getSessionDurationMs({ conversation_id: 'new-session-1' }, { now: t0, cacheDir, baseDirs: [dir] }),
-    ).toBe(0);
+    const conv = 'active-session-1';
+    // Idle session starts at 0 and stays frozen at 0 even after sitting idle for 1 hour
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'idle' }, { now: t0, cacheDir, baseDirs: [dir] })).toBe(0);
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'idle' }, { now: t0 + 3_600_000, cacheDir, baseDirs: [dir] })).toBe(0);
 
-    // Subsequent tick advances elapsed time (even after clearing in-memory cache via disk persistence)
-    clearSessionClockCache();
+    // Turn 1 starts at t1 (working -> tool_use -> confirmation pause -> tool_use -> idle)
+    const t1 = t0 + 3_600_000;
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'working' }, { now: t1, cacheDir, baseDirs: [dir] })).toBe(0);
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'tool_use' }, { now: t1 + 5_000, cacheDir, baseDirs: [dir] })).toBe(5_000);
+
+    // Confirmation prompt pauses clock after banking 3s (total 8s), user waits 2 min -> still 8s
     expect(
       getSessionDurationMs(
-        { conversation_id: 'new-session-1' },
-        { now: t0 + 42_000, cacheDir, baseDirs: [dir] },
+        { conversation_id: conv, agent_state: 'tool_use', tool_confirmation_pending: true },
+        { now: t1 + 8_000, cacheDir, baseDirs: [dir] },
       ),
-    ).toBe(42_000);
+    ).toBe(8_000);
+    expect(
+      getSessionDurationMs(
+        { conversation_id: conv, agent_state: 'reviewing', tool_confirmation_pending: true },
+        { now: t1 + 128_000, cacheDir, baseDirs: [dir] },
+      ),
+    ).toBe(8_000);
+
+    // User approves -> resumes for 7s -> finishes into idle => 15s total
+    expect(
+      getSessionDurationMs(
+        { conversation_id: conv, agent_state: 'tool_use', tool_confirmation_pending: false },
+        { now: t1 + 129_000, cacheDir, baseDirs: [dir] },
+      ),
+    ).toBe(8_000);
+    clearSessionClockCache(); // verify disk persistence across processes
+    expect(
+      getSessionDurationMs({ conversation_id: conv, agent_state: 'idle' }, { now: t1 + 136_000, cacheDir, baseDirs: [dir] }),
+    ).toBe(15_000);
+
+    // Session sits idle for 5 hours -> stays frozen at 15s
+    clearSessionClockCache();
+    const t2 = t1 + 136_000 + 5 * 3_600_000;
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'idle' }, { now: t2, cacheDir, baseDirs: [dir] })).toBe(15_000);
+
+    // Turn 2 runs for 10s (thinking -> idle) => 25s total
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'thinking' }, { now: t2 + 1_000, cacheDir, baseDirs: [dir] })).toBe(15_000);
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'idle' }, { now: t2 + 11_000, cacheDir, baseDirs: [dir] })).toBe(25_000);
+
+    // Stale crash/sleep gap (>10 min while active) is NOT counted
+    const t3 = t2 + 20_000;
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'working' }, { now: t3, cacheDir, baseDirs: [dir] })).toBe(25_000);
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'idle' }, { now: t3 + 2 * 3_600_000, cacheDir, baseDirs: [dir] })).toBe(25_000);
+
+    // Legacy v1 wall-clock cache file is automatically discarded on upgrade
+    const legacyConv = 'legacy-v1-conv';
+    const hash = createHash('sha256').update(legacyConv).digest('hex').slice(0, 16);
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, `session-${hash}.json`), JSON.stringify({ version: 1, startedAt: t0 - 7_200_000 }));
+    expect(getSessionDurationMs({ conversation_id: legacyConv, agent_state: 'idle' }, { now: t0, cacheDir, baseDirs: [dir] })).toBe(0);
   });
 
   it('covers resolveTranscriptPath edge cases (session_id, transcript_full.jsonl, directory path, path traversal, antigravity swap)', () => {
@@ -769,17 +867,22 @@ describe('transcript & widget fallback regressions', () => {
     expect(resolveTranscriptPath({ transcript_path: cliPath }, [])).toBe(agyTranscript);
   });
 
-  it('renders session-clock and session-cost-rate across resolved transcript, zero-reported duration, and cache fallback', () => {
+  it('renders session-clock and session-cost-rate across resolved transcript, zero-reported duration, and active cache fallback', () => {
     const dir = makeTmpDir();
     const cacheDir = path.join(dir, 'clock-cache');
     const convId = 'conv-clock-widgets';
     const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs');
     fs.mkdirSync(logsDir, { recursive: true });
     const t0 = 1_700_000_000_000;
-    const thirtyMinAgo = new Date(t0 - 1_800_000).toISOString();
+    // 3 turns of 10m each = 30m active, separated by 2h idle gaps (total wall time > 4h, active = 30m)
+    const turn = (startOffsetMs: number, durMs: number, stepBase: number) => [
+      JSON.stringify({ step_index: stepBase, type: 'USER_INPUT', created_at: new Date(t0 - startOffsetMs).toISOString() }),
+      JSON.stringify({ step_index: stepBase + 1, type: 'PLANNER_RESPONSE', created_at: new Date(t0 - startOffsetMs).toISOString(), tool_calls: [{ name: 'run_command' }] }),
+      JSON.stringify({ step_index: stepBase + 2, type: 'GENERIC', created_at: new Date(t0 - startOffsetMs + durMs).toISOString() }),
+    ];
     fs.writeFileSync(
       path.join(logsDir, 'transcript.jsonl'),
-      `${JSON.stringify({ step_index: 0, created_at: thirtyMinAgo })}\n`,
+      [...turn(16_000_000, 600_000, 0), ...turn(9_000_000, 600_000, 3), ...turn(2_000_000, 600_000, 6)].join('\n') + '\n',
     );
 
     const clockWidget = getWidget('session-clock')!;
@@ -787,23 +890,26 @@ describe('transcript & widget fallback regressions', () => {
 
     // Direct widget -> getSessionDurationMs(context.data) via AGY_STATUSLINE_SETTINGS
     const prevSettingsEnv = process.env.AGY_STATUSLINE_SETTINGS;
+    const prevCacheEnv = process.env.AGY_STATUSLINE_CACHE_DIR;
     process.env.AGY_STATUSLINE_SETTINGS = path.join(dir, 'settings.json');
+    process.env.AGY_STATUSLINE_CACHE_DIR = path.join(dir, 'env-cache');
     try {
-      const dataConv: StatusJSON = { conversation_id: convId, cost: { total_usd: 1 } };
+      const dataConv: StatusJSON = { conversation_id: convId, agent_state: 'idle', cost: { total_usd: 1 } };
       const renderedClock = clockWidget.render({ id: 'c1', type: 'session-clock' }, { data: dataConv }, DEFAULT_SETTINGS);
-      expect(renderedClock).toMatch(/^⏱ \d+h \d+m$|^⏱ \d+m \d+s$/);
-      expect(renderedClock).not.toBe('⏱ --');
+      expect(renderedClock).toBe('⏱ 30m 0s');
       expect(
         rateWidget.render({ id: 'r1', type: 'session-cost-rate' }, { data: dataConv }, DEFAULT_SETTINGS),
-      ).not.toBe('$--/hr');
+      ).toBe('$2.00/hr');
     } finally {
       if (prevSettingsEnv === undefined) delete process.env.AGY_STATUSLINE_SETTINGS;
       else process.env.AGY_STATUSLINE_SETTINGS = prevSettingsEnv;
+      if (prevCacheEnv === undefined) delete process.env.AGY_STATUSLINE_CACHE_DIR;
+      else process.env.AGY_STATUSLINE_CACHE_DIR = prevCacheEnv;
     }
 
     // Deterministic checks with injected `now` for conversation_id, session_id, rawValue, custom label, and cost.total_duration_ms: 0
     const durConv = getSessionDurationMs(
-      { conversation_id: convId, cost: { total_duration_ms: 0 } },
+      { conversation_id: convId, agent_state: 'idle', cost: { total_duration_ms: 0 } },
       { now: t0, baseDirs: [dir], cacheDir },
     );
     expect(durConv).toBe(1_800_000);
@@ -837,12 +943,12 @@ describe('transcript & widget fallback regressions', () => {
     ).toBe('$2.00/hr');
 
     // session_id only
-    const durSess = getSessionDurationMs({ session_id: convId }, { now: t0, baseDirs: [dir], cacheDir });
+    const durSess = getSessionDurationMs({ session_id: convId, agent_state: 'idle' }, { now: t0, baseDirs: [dir], cacheDir });
     expect(durSess).toBe(1_800_000);
 
     // cost.total_duration_ms: 0 with no transcript renders ⏱ 0s and $--/hr (< 60s)
     const durZero = getSessionDurationMs(
-      { conversation_id: 'no-transcript-conv', cost: { total_duration_ms: 0 } },
+      { conversation_id: 'no-transcript-conv', agent_state: 'idle', cost: { total_duration_ms: 0 } },
       { now: t0, baseDirs: [dir], cacheDir },
     );
     expect(durZero).toBe(0);
@@ -861,22 +967,26 @@ describe('transcript & widget fallback regressions', () => {
       ),
     ).toBe('$--/hr');
 
-    // Fresh conversation_id cache fallback: 0s -> 15s (session-cost-rate still $--/hr under 60s)
-    const dFresh1 = getSessionDurationMs({ conversation_id: 'fresh-widget-conv' }, { now: t0, baseDirs: [dir], cacheDir });
-    const dFresh2 = getSessionDurationMs(
-      { conversation_id: 'fresh-widget-conv' },
-      { now: t0 + 15_000, baseDirs: [dir], cacheDir },
+    // Fresh conversation_id active cache: stays 0s while idle, advances 15s while working, freezes on idle
+    const dIdle1 = getSessionDurationMs({ conversation_id: 'fresh-widget-conv', agent_state: 'idle' }, { now: t0, baseDirs: [dir], cacheDir });
+    const dIdle2 = getSessionDurationMs({ conversation_id: 'fresh-widget-conv', agent_state: 'idle' }, { now: t0 + 60_000, baseDirs: [dir], cacheDir });
+    expect(dIdle1).toBe(0);
+    expect(dIdle2).toBe(0);
+    getSessionDurationMs({ conversation_id: 'fresh-widget-conv', agent_state: 'working' }, { now: t0 + 60_000, baseDirs: [dir], cacheDir });
+    const dAfterWork = getSessionDurationMs(
+      { conversation_id: 'fresh-widget-conv', agent_state: 'idle' },
+      { now: t0 + 75_000, baseDirs: [dir], cacheDir },
     );
     expect(
-      clockWidget.render({ id: 'c6', type: 'session-clock' }, { sessionDurationMs: dFresh1 }, DEFAULT_SETTINGS),
+      clockWidget.render({ id: 'c6', type: 'session-clock' }, { sessionDurationMs: dIdle1 }, DEFAULT_SETTINGS),
     ).toBe('⏱ 0s');
     expect(
-      clockWidget.render({ id: 'c7', type: 'session-clock' }, { sessionDurationMs: dFresh2 }, DEFAULT_SETTINGS),
+      clockWidget.render({ id: 'c7', type: 'session-clock' }, { sessionDurationMs: dAfterWork }, DEFAULT_SETTINGS),
     ).toBe('⏱ 15s');
     expect(
       rateWidget.render(
         { id: 'r4', type: 'session-cost-rate' },
-        { data: { cost: { total_usd: 1 } }, sessionDurationMs: dFresh2 },
+        { data: { cost: { total_usd: 1 } }, sessionDurationMs: dAfterWork },
         DEFAULT_SETTINGS,
       ),
     ).toBe('$--/hr');
