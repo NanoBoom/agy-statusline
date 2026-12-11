@@ -11,7 +11,7 @@ import { buildConfigWarningBadge, renderAllLines } from './utils/renderer';
 import { resolveTokenSpeed } from './utils/token-speed';
 import { getSessionDurationMs, resolveThinkingEffort } from './utils/transcript';
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const HELP_TEXT = `agy-statusline — Customizable status line for Antigravity CLI
 
 Usage:

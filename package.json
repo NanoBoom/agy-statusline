@@ -1,6 +1,6 @@
 {
   "name": "@nanoboom/agy-statusline",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "A highly customizable status line formatter and interactive TUI editor for Antigravity CLI",
   "license": "MIT",
   "author": "NanoBoom",

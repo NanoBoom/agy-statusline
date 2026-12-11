@@ -60,7 +60,7 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
 
   it('supports preview, install, uninstall, import --apply, export, --version, and --help', () => {
     const dir = tmpDir();
-    expect(runCli(dir, ['--version']).trim()).toBe('1.0.1');
+    expect(runCli(dir, ['--version']).trim()).toBe('1.0.2');
     expect(runCli(dir, ['--help'])).toContain('agy-statusline');
 
     const prev = runCli(dir, ['preview', '90']);
@@ -288,6 +288,74 @@ describe('CLI End-to-End (built dist/agy-statusline.js)', () => {
       JSON.stringify({ conversation_id: convFresh, agent_state: 'idle' }),
     ).trim();
     expect(afterIdleOut).toBe(afterWorkOut);
+
+    // 3. Running subagent keeps session-clock ticking while main thread is idle, and cold-start seeds subagent transcripts
+    const convSubLive = 'e2e-clock-subagent-live';
+    expect(
+      runCli(
+        dir,
+        ['render'],
+        JSON.stringify({
+          conversation_id: convSubLive,
+          agent_state: 'idle',
+          subagents: [{ name: 'research', status: 'running' }],
+        }),
+      ).trim(),
+    ).toBe('⏱ 0s');
+    await new Promise((r) => setTimeout(r, 1100));
+    const afterSubagentOut = runCli(
+      dir,
+      ['render'],
+      JSON.stringify({
+        conversation_id: convSubLive,
+        agent_state: 'idle',
+        subagents: [{ name: 'research', status: 'completed' }],
+      }),
+    ).trim();
+    expect(afterSubagentOut).toMatch(/^⏱ [1-9]\d*s$/);
+
+    const parentSubConv = 'e2e-clock-parent-sub';
+    const childSubConv = 'e2e-clock-child-sub';
+    const parentLogs = path.join(dir, 'brain', parentSubConv, '.system_generated', 'logs');
+    const childLogs = path.join(dir, 'brain', childSubConv, '.system_generated', 'logs');
+    fs.mkdirSync(parentLogs, { recursive: true });
+    fs.mkdirSync(childLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(childLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'SYSTEM_MESSAGE', created_at: '2026-12-08T05:00:10Z' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:10Z', tool_calls: [{ name: 'read_file' }] }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-12-08T05:03:00Z' }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:03:10Z' }),
+      ].join('\n') + '\n',
+    );
+    fs.writeFileSync(
+      path.join(parentLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-08T05:00:00Z' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:00Z', tool_calls: [{ name: 'invoke_subagent' }] }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'GENERIC',
+          created_at: '2026-12-08T05:00:08Z',
+          content: `Created the following subagent:\n{"conversationId":"${childSubConv}"}`,
+        }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:10Z' }),
+        JSON.stringify({
+          step_index: 4,
+          type: 'SYSTEM_MESSAGE',
+          created_at: '2026-12-08T05:03:10Z',
+          content: `[Message] timestamp=2026-12-08T05:03:10Z sender=${childSubConv} content=done`,
+        }),
+        JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:03:20Z' }),
+      ].join('\n') + '\n',
+    );
+    const parentSubOut = runCli(
+      dir,
+      ['render'],
+      JSON.stringify({ conversation_id: parentSubConv, agent_state: 'idle' }),
+    ).trim();
+    expect(parentSubOut).toBe('⏱ 3m 20s');
   });
 
   it('renders session-clock, session-cost-rate, input-speed, output-speed, and total-speed together via built CLI', async () => {

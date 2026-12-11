@@ -14,6 +14,7 @@ import {
   getSessionDurationMs,
   getTranscriptActiveDurationMs,
   getTranscriptTokenSpeeds,
+  hasActiveSubagent,
   isAgentActive,
   resolveThinkingEffort,
   resolveTranscriptPath,
@@ -823,12 +824,232 @@ describe('transcript & widget fallback regressions', () => {
     expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'working' }, { now: t3, cacheDir, baseDirs: [dir] })).toBe(25_000);
     expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'idle' }, { now: t3 + 2 * 3_600_000, cacheDir, baseDirs: [dir] })).toBe(25_000);
 
-    // Legacy v1 wall-clock cache file is automatically discarded on upgrade
+    // Legacy v1 & v2 cache files are automatically discarded on upgrade
     const legacyConv = 'legacy-v1-conv';
     const hash = createHash('sha256').update(legacyConv).digest('hex').slice(0, 16);
     fs.mkdirSync(cacheDir, { recursive: true });
     fs.writeFileSync(path.join(cacheDir, `session-${hash}.json`), JSON.stringify({ version: 1, startedAt: t0 - 7_200_000 }));
     expect(getSessionDurationMs({ conversation_id: legacyConv, agent_state: 'idle' }, { now: t0, cacheDir, baseDirs: [dir] })).toBe(0);
+
+    const legacyV2Conv = 'legacy-v2-conv';
+    const hashV2 = createHash('sha256').update(legacyV2Conv).digest('hex').slice(0, 16);
+    fs.writeFileSync(
+      path.join(cacheDir, `session-${hashV2}.json`),
+      JSON.stringify({ version: 2, accumulatedMs: 999_000, lastActiveAt: null, updatedAt: t0 }),
+    );
+    expect(getSessionDurationMs({ conversation_id: legacyV2Conv, agent_state: 'idle' }, { now: t0, cacheDir, baseDirs: [dir] })).toBe(0);
+  });
+
+  it('keeps session-clock running while subagents are active even when the main thread is idle', () => {
+    const dir = makeTmpDir();
+    const cacheDir = path.join(dir, 'clock-cache');
+    const t0 = 1_700_000_000_000;
+
+    // hasActiveSubagent & isAgentActive with subagent states
+    expect(hasActiveSubagent({ subagents: [{ name: 'a', status: 'running' }] })).toBe(true);
+    expect(hasActiveSubagent({ subagents: [{ name: 'a', status: 'WORKING' }] })).toBe(true);
+    expect(hasActiveSubagent({ subagents: [{ name: 'a', status: 'completed' }, { name: 'b', status: 'tool_use' }] })).toBe(true);
+    expect(hasActiveSubagent({ subagents: [{ name: 'a', status: 'completed' }, { name: 'b', status: 'failed' }] })).toBe(false);
+    expect(hasActiveSubagent({ subagents: [{ name: 'a', status: 'waiting' }] })).toBe(false);
+    expect(hasActiveSubagent({ subagents: [] })).toBe(false);
+    expect(hasActiveSubagent({})).toBe(false);
+
+    expect(isAgentActive({ agent_state: 'idle', subagents: [{ name: 'worker', status: 'running' }] })).toBe(true);
+    expect(isAgentActive({ agent_state: 'reviewing', subagents: [{ name: 'worker', status: 'running' }] })).toBe(true);
+    expect(
+      isAgentActive({
+        agent_state: 'idle',
+        tool_confirmation_pending: true,
+        subagents: [{ name: 'worker', status: 'running' }],
+      }),
+    ).toBe(false);
+    expect(isAgentActive({ agent_state: 'idle', subagents: [{ name: 'worker', status: 'completed' }] })).toBe(false);
+
+    const conv = 'subagent-live-conv';
+    // Main thread works for 10s, spawns subagent, then main thread goes idle while subagent runs for 45s
+    expect(getSessionDurationMs({ conversation_id: conv, agent_state: 'working' }, { now: t0, cacheDir, baseDirs: [dir] })).toBe(0);
+    expect(
+      getSessionDurationMs(
+        { conversation_id: conv, agent_state: 'idle', subagents: [{ name: 'research', status: 'running' }] },
+        { now: t0 + 10_000, cacheDir, baseDirs: [dir] },
+      ),
+    ).toBe(10_000);
+    // Mid-run tick while main is still idle and subagent is still running
+    clearSessionClockCache();
+    expect(
+      getSessionDurationMs(
+        { conversation_id: conv, agent_state: 'idle', subagents: [{ name: 'research', status: 'running' }] },
+        { now: t0 + 35_000, cacheDir, baseDirs: [dir] },
+      ),
+    ).toBe(35_000);
+    // Subagent finishes -> final 20s banked (total 55s), clock pauses
+    expect(
+      getSessionDurationMs(
+        { conversation_id: conv, agent_state: 'idle', subagents: [{ name: 'research', status: 'completed' }] },
+        { now: t0 + 55_000, cacheDir, baseDirs: [dir] },
+      ),
+    ).toBe(55_000);
+    // Idle for 2 hours with only completed subagents -> remains frozen at 55s
+    expect(
+      getSessionDurationMs(
+        { conversation_id: conv, agent_state: 'idle', subagents: [{ name: 'research', status: 'completed' }] },
+        { now: t0 + 55_000 + 7_200_000, cacheDir, baseDirs: [dir] },
+      ),
+    ).toBe(55_000);
+  });
+
+  it('merges main thread and subagent transcript intervals without double-counting parallel runs or losing >10m subagents', () => {
+    const dir = makeTmpDir();
+    const cacheDir = path.join(dir, 'clock-cache');
+    const parentId = 'parent-conv-1';
+    const subA = 'subagent-a-1';
+    const subB = 'subagent-b-2';
+    const subNested = 'subagent-nested-3';
+
+    const writeBrainTranscript = (id: string, entries: Record<string, unknown>[]) => {
+      const logs = path.join(dir, 'brain', id, '.system_generated', 'logs');
+      fs.mkdirSync(logs, { recursive: true });
+      const filePath = path.join(logs, 'transcript.jsonl');
+      fs.writeFileSync(filePath, `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`);
+      return filePath;
+    };
+
+    // Subagent A runs 05:00:10 -> 05:12:10 (12m total via active steps, > 10m MAX_ACTIVE_GAP_MS) and spawns nested subagent
+    writeBrainTranscript(subNested, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: '2026-12-08T05:11:00Z' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:11:00Z', tool_calls: [{ name: 'read_file' }] },
+      { step_index: 2, type: 'GENERIC', created_at: '2026-12-08T05:13:00Z' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:13:10Z' },
+    ]);
+    const subAPath = writeBrainTranscript(subA, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: '2026-12-08T05:00:10Z' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:10Z', tool_calls: [{ name: 'read_file' }] },
+      { step_index: 2, type: 'GENERIC', created_at: '2026-12-08T05:05:10Z' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:05:10Z', tool_calls: [{ name: 'invoke_subagent' }] },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        created_at: '2026-12-08T05:11:00Z',
+        content: `Created the following subagent:\n{"conversationId":"${subNested}"}`,
+      },
+      { step_index: 5, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:12:10Z' },
+    ]);
+
+    // Subagent B runs in parallel with A from 05:00:10 -> 05:03:10 (completely overlapped -> must NOT double-count)
+    const subBPath = writeBrainTranscript(subB, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: '2026-12-08T05:00:10Z' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:10Z', tool_calls: [{ name: 'run_command' }] },
+      { step_index: 2, type: 'GENERIC', created_at: '2026-12-08T05:03:00Z' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:03:10Z' },
+    ]);
+
+    // Parent: Turn 1 (05:00:00 -> 05:00:10) spawns A & B, waits idle while A/B/nested run until 05:13:10,
+    // gets reply at 05:13:10 -> finishes at 05:13:20. Then 2h real user idle gap. Then Turn 2: 07:13:20 -> 07:13:40 (20s).
+    const parentPath = writeBrainTranscript(parentId, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-08T05:00:00Z' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-08T05:00:00Z',
+        tool_calls: [{ name: 'invoke_subagent' }, { name: 'invoke_subagent' }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        created_at: '2026-12-08T05:00:05Z',
+        content: `Created the following subagent:\n{"conversationId":"${subA}","logAbsoluteUri":"file://${subAPath}"}`,
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        created_at: '2026-12-08T05:00:08Z',
+        content: `Created the following subagent:\n{"conversationId":"${subB}","logAbsoluteUri":"file://${subBPath}"}`,
+      },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:10Z' },
+      {
+        step_index: 5,
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-08T05:13:10Z',
+        content: `[Message] timestamp=2026-12-08T05:13:10Z sender=${subA} priority=MESSAGE_PRIORITY_HIGH content=done`,
+      },
+      { step_index: 6, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:13:20Z' },
+      // 2-hour idle gap
+      { step_index: 7, type: 'USER_INPUT', created_at: '2026-12-08T07:13:20Z' },
+      { step_index: 8, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T07:13:40Z' },
+    ]);
+
+    const later = Date.parse('2026-12-08T10:00:00Z');
+    // Union: [05:00:00, 05:13:20] = 800s + [07:13:20, 07:13:40] = 20s => 820s (820_000 ms)
+    expect(getTranscriptActiveDurationMs(parentPath, later)).toBe(820_000);
+    expect(
+      getSessionDurationMs({ conversation_id: parentId, agent_state: 'idle' }, { now: later, baseDirs: [dir], cacheDir }),
+    ).toBe(820_000);
+
+    // Fallback when child transcript files do NOT exist: uses parent spawn -> reply, send_message -> reply, and kill spans;
+    // unreplied subagents without child transcript files do NOT inflate idle time.
+    const fallbackPath = path.join(dir, 'parent-fallback.jsonl');
+    fs.writeFileSync(
+      fallbackPath,
+      [
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-08T05:00:00Z' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:00Z', tool_calls: [{ name: 'invoke_subagent' }] },
+        {
+          step_index: 2,
+          type: 'GENERIC',
+          created_at: '2026-12-08T05:00:05Z',
+          content: 'Created the following subagent:\n{"conversationId":"missing-sub-1"}',
+        },
+        { step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:00:10Z' },
+        // Subagent 1 replies after 2m (05:02:10) -> fallback span [05:00:05, 05:02:10]
+        {
+          step_index: 4,
+          type: 'SYSTEM_MESSAGE',
+          created_at: '2026-12-08T05:02:10Z',
+          content: '[Message] timestamp=2026-12-08T05:02:10Z sender=missing-sub-1 content=part1',
+        },
+        // Parent resumes subagent 1 via send_message and spawns an unreplied subagent 2
+        {
+          step_index: 5,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T05:02:15Z',
+          tool_calls: [
+            { name: 'send_message', args: { Recipient: '"missing-sub-1"', Message: 'continue' } },
+            { name: 'invoke_subagent' },
+          ],
+        },
+        {
+          step_index: 6,
+          type: 'GENERIC',
+          created_at: '2026-12-08T05:02:20Z',
+          content: 'Created the following subagent:\n{"conversationId":"unreplied-sub-2"}',
+        },
+        { step_index: 7, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:02:20Z' },
+        // Subagent 1 replies again at 05:03:00 -> fallback span [05:02:15, 05:03:00]
+        {
+          step_index: 8,
+          type: 'SYSTEM_MESSAGE',
+          created_at: '2026-12-08T05:03:00Z',
+          content: '[Message] timestamp=2026-12-08T05:03:00Z sender=missing-sub-1 content=part2',
+        },
+        {
+          step_index: 9,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-08T05:03:10Z',
+          tool_calls: [{ name: 'manage_subagents', args: { Action: '"kill"', ConversationIds: '["unreplied-sub-2"]' } }],
+        },
+        { step_index: 10, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:03:15Z' },
+        // Another subagent spawned at 05:03:15 that never replies or gets killed -> must not extend to `later` (10:00:00)
+        {
+          step_index: 11,
+          type: 'GENERIC',
+          created_at: '2026-12-08T05:03:15Z',
+          content: 'Created the following subagent:\n{"conversationId":"orphan-sub-3"}',
+        },
+        { step_index: 12, type: 'PLANNER_RESPONSE', created_at: '2026-12-08T05:03:15Z' },
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+    );
+    // Continuous union from 05:00:00 -> 05:03:15 = 195s (195_000 ms), NOT hours up to `later`
+    expect(getTranscriptActiveDurationMs(fallbackPath, later)).toBe(195_000);
   });
 
   it('covers resolveTranscriptPath edge cases (session_id, transcript_full.jsonl, directory path, path traversal, antigravity swap)', () => {

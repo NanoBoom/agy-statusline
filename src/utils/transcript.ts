@@ -1,21 +1,39 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { StatusJSON } from '../types/StatusJSON';
 import { expandTilde, shortHash, writeAtomicJson } from './config';
 
 export interface TranscriptTokenSpeeds { inputTps: number | null; outputTps: number | null; totalTps: number | null }
 export interface GetSessionDurationOptions { now?: number; cacheDir?: string; skipDiskCache?: boolean; baseDirs?: string[] }
 
-const MAX_TURN_MS = 600_000, MIN_TURN_MS = 1000, CLOCK_VER = 2, CLOCK_TTL_MS = 7 * 86_400_000;
-const MAX_ACTIVE_GAP_MS = 600_000, MAX_TRANSCRIPT_SCAN_BYTES = 8 * 1024 * 1024;
+const MAX_TURN_MS = 600_000, MIN_TURN_MS = 1000, CLOCK_VER = 3, CLOCK_TTL_MS = 7 * 86_400_000;
+const MAX_ACTIVE_GAP_MS = 600_000, MAX_SUBAGENT_FALLBACK_GAP_MS = 1_800_000, MAX_TRANSCRIPT_SCAN_BYTES = 8 * 1024 * 1024;
+const MAX_SUBAGENT_DEPTH = 3, MAX_SUBAGENT_FILES = 64;
 const ACTIVE_AGENT_STATES = new Set(['working', 'thinking', 'tool_use', 'tool']);
+const ACTIVE_SUBAGENT_STATES = new Set(['running', 'working', 'thinking', 'tool_use', 'tool', 'in_progress']);
 const PAREN_EFFORT_RE = /(?:^|\s)\((low|medium|high|xhigh|max)\)\s*$/i;
 const DELIM_EFFORT_RE = /(?:^|[-_/: ])(low|medium|high|xhigh|max)$/i;
+const SUBAGENT_ID_RE = /"conversationId"\s*:\s*"([^"]+)"/;
+const SUBAGENT_LOG_URI_RE = /"logAbsoluteUri"\s*:\s*"([^"]+)"/;
+const MSG_SENDER_RE = /\bsender=([^\s\]]+)/;
 
+type TimeInterval = [number, number];
+interface SubagentRef { id: string; logUri: string | null }
+interface SubagentSpan { id: string; start: number; end: number }
 interface ClockState { version: typeof CLOCK_VER; accumulatedMs: number; lastActiveAt: number | null; updatedAt: number }
 interface TailCache { size: number; mtimeMs: number; speeds?: TranscriptTokenSpeeds | null; plannerMs?: number | null; effort?: string | null }
-interface TranscriptActiveCache { size: number; mtimeMs: number; baseMs: number | null; lastType: string | null; lastTs: number | null }
+interface TranscriptActiveCache {
+  size: number;
+  mtimeMs: number;
+  valid: boolean;
+  intervals: TimeInterval[];
+  subagents: SubagentRef[];
+  fallbackSpans: SubagentSpan[];
+  lastType: string | null;
+  lastTs: number | null;
+}
 
 const clockMem = new Map<string, ClockState>();
 const tailMem = new Map<string, TailCache>();
@@ -23,10 +41,19 @@ const activeMem = new Map<string, TranscriptActiveCache>();
 
 export function clearSessionClockCache(): void { clockMem.clear(); tailMem.clear(); activeMem.clear(); }
 
+export function hasActiveSubagent(data: StatusJSON | undefined): boolean {
+  if (!data || !Array.isArray(data.subagents)) return false;
+  for (let i = 0; i < data.subagents.length; i++) {
+    const raw = data.subagents[i]?.status;
+    if (typeof raw === 'string' && ACTIVE_SUBAGENT_STATES.has(raw.trim().toLowerCase())) return true;
+  }
+  return false;
+}
+
 export function isAgentActive(data: StatusJSON | undefined): boolean {
   if (!data || data.tool_confirmation_pending === true) return false;
   const st = typeof data.agent_state === 'string' ? data.agent_state.trim().toLowerCase() : '';
-  return ACTIVE_AGENT_STATES.has(st);
+  return ACTIVE_AGENT_STATES.has(st) || hasActiveSubagent(data);
 }
 
 export function parseTimestampMs(val: unknown): number | null {
@@ -254,8 +281,42 @@ function resolveTranscriptWithStat(data: StatusJSON | undefined, baseDirsOverrid
 export const resolveTranscriptPath = (data: StatusJSON | undefined, baseDirs?: string[]): string | null =>
   resolveTranscriptWithStat(data, baseDirs)?.path ?? null;
 
+function unquoteToolArg(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  let s = val.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(s);
+      if (typeof parsed === 'string') s = parsed.trim();
+    } catch {
+      s = s.slice(1, -1).trim();
+    }
+  }
+  return s || null;
+}
+
+function parseStringListArg(val: unknown): string[] {
+  if (Array.isArray(val)) {
+    return val.map(unquoteToolArg).filter((s): s is string => s !== null);
+  }
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (s.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(s);
+        if (Array.isArray(parsed)) return parsed.map(unquoteToolArg).filter((x): x is string => x !== null);
+      } catch { /* ignore */ }
+    }
+    const single = unquoteToolArg(s);
+    return single ? [single] : [];
+  }
+  return [];
+}
+
 function scanTranscriptActive(tp: string, stat: fs.Stats): TranscriptActiveCache {
-  const empty: TranscriptActiveCache = { size: stat.size, mtimeMs: stat.mtimeMs, baseMs: null, lastType: null, lastTs: null };
+  const empty: TranscriptActiveCache = {
+    size: stat.size, mtimeMs: stat.mtimeMs, valid: false, intervals: [], subagents: [], fallbackSpans: [], lastType: null, lastTs: null,
+  };
   if (!Number.isFinite(stat.size) || stat.size <= 0) return empty;
   let text: string;
   try {
@@ -276,10 +337,20 @@ function scanTranscriptActive(tp: string, stat: fs.Stats): TranscriptActiveCache
     }
   } catch { return empty; }
 
-  let totalMs = 0, validCount = 0;
+  const intervals: TimeInterval[] = [];
+  const subagentMap = new Map<string, SubagentRef>();
+  const activeSubagents = new Map<string, number>();
+  const fallbackSpans: SubagentSpan[] = [];
+  let validCount = 0;
   let turnStart: number | null = null, turnEnd: number | null = null, turnEnded = false;
   let lastType: string | null = null, lastTs: number | null = null;
-  const flush = () => { if (turnStart !== null && turnEnd !== null && turnEnd > turnStart) totalMs += turnEnd - turnStart; };
+  const flush = () => { if (turnStart !== null && turnEnd !== null && turnEnd > turnStart) intervals.push([turnStart, turnEnd]); };
+  const closeSubagent = (id: string, endTs: number) => {
+    const st = activeSubagents.get(id);
+    if (st === undefined) return;
+    activeSubagents.delete(id);
+    if (endTs > st) fallbackSpans.push({ id, start: st, end: endTs });
+  };
 
   for (let start = 0; start < text.length; ) {
     let end = text.indexOf('\n', start);
@@ -297,7 +368,8 @@ function scanTranscriptActive(tp: string, stat: fs.Stats): TranscriptActiveCache
     if (ts === null) continue;
     validCount++;
     const type = typeof obj.type === 'string' ? obj.type : null;
-    const hasToolCalls = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+    const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : null;
+    const hasToolCalls = Boolean(toolCalls && toolCalls.length > 0);
     lastType = type;
     lastTs = ts;
 
@@ -321,20 +393,113 @@ function scanTranscriptActive(tp: string, stat: fs.Stats): TranscriptActiveCache
       }
       turnEnded = (type === 'PLANNER_RESPONSE' && !hasToolCalls) || type === 'ERROR_MESSAGE';
     }
+
+    const content = typeof obj.content === 'string' ? obj.content : null;
+    if (type === 'GENERIC' && content && content.includes('Created the following subagent:')) {
+      const idMatch = SUBAGENT_ID_RE.exec(content);
+      const sid = idMatch?.[1]?.trim() ?? '';
+      if (sid && isSafeId(sid)) {
+        const uriMatch = SUBAGENT_LOG_URI_RE.exec(content);
+        const logUri = uriMatch?.[1]?.trim() ?? null;
+        if (!subagentMap.has(sid)) subagentMap.set(sid, { id: sid, logUri });
+        else if (logUri && !subagentMap.get(sid)!.logUri) subagentMap.get(sid)!.logUri = logUri;
+        activeSubagents.set(sid, ts);
+      }
+    } else if (type === 'SYSTEM_MESSAGE' && content && content.includes('sender=')) {
+      const sm = MSG_SENDER_RE.exec(content);
+      if (sm?.[1]) closeSubagent(sm[1], ts);
+    } else if (type === 'PLANNER_RESPONSE' && toolCalls) {
+      for (let i = 0; i < toolCalls.length; i++) {
+        const call = toolCalls[i] as { name?: unknown; args?: Record<string, unknown> } | null;
+        if (!call || typeof call !== 'object') continue;
+        if (call.name === 'send_message' && call.args && typeof call.args === 'object') {
+          const rec = unquoteToolArg(call.args.Recipient ?? call.args.recipient);
+          if (rec && subagentMap.has(rec) && !activeSubagents.has(rec)) activeSubagents.set(rec, ts);
+        } else if (call.name === 'manage_subagents' && call.args && typeof call.args === 'object') {
+          const action = unquoteToolArg(call.args.Action ?? call.args.action)?.toLowerCase();
+          if (action === 'kill_all') {
+            for (const sid of [...activeSubagents.keys()]) closeSubagent(sid, ts);
+          } else if (action === 'kill') {
+            for (const sid of parseStringListArg(call.args.ConversationIds ?? call.args.conversationIds)) closeSubagent(sid, ts);
+          }
+        }
+      }
+    }
   }
   flush();
-  return { size: stat.size, mtimeMs: stat.mtimeMs, baseMs: validCount > 0 ? totalMs : null, lastType, lastTs };
+  return {
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    valid: validCount > 0,
+    intervals,
+    subagents: [...subagentMap.values()],
+    fallbackSpans,
+    lastType,
+    lastTs,
+  };
 }
 
-function computeTranscriptActiveDuration(tp: string, stat: fs.Stats, now: number): number | null {
+function inferBrainDir(transcriptPath: string): string | null {
+  const dir = path.dirname(transcriptPath);
+  if (path.basename(dir) === 'logs' && path.basename(path.dirname(dir)) === '.system_generated') {
+    const convDir = path.dirname(path.dirname(dir));
+    const brainDir = path.dirname(convDir);
+    if (path.basename(brainDir) === 'brain') return brainDir;
+  }
+  const maybeBrain = path.dirname(dir);
+  return path.basename(maybeBrain) === 'brain' ? maybeBrain : null;
+}
+
+function resolveSubagentTranscript(parentPath: string, ref: SubagentRef): { path: string; stat: fs.Stats } | null {
+  const seen = new Set<string>(), candidates: string[] = [];
+  const add = (p: string) => { const s = p.trim(); if (s && !seen.has(s)) { seen.add(s); candidates.push(s); } };
+  const brainDir = inferBrainDir(parentPath);
+  if (brainDir) {
+    add(path.join(brainDir, ref.id, '.system_generated', 'logs', 'transcript.jsonl'));
+    add(path.join(brainDir, ref.id, '.system_generated', 'logs', 'transcript_full.jsonl'));
+    add(path.join(brainDir, ref.id, 'transcript.jsonl'));
+  }
+  if (ref.logUri && ref.logUri.startsWith('file://')) {
+    try {
+      const p = fileURLToPath(ref.logUri);
+      const base = path.basename(p);
+      if (base === 'transcript.jsonl' || base === 'transcript_full.jsonl') add(p);
+    } catch { /* ignore invalid URI */ }
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    const st = getStat(candidates[i]);
+    if (st?.isFile()) return { path: candidates[i], stat: st };
+  }
+  return null;
+}
+
+function getCachedTranscriptActive(tp: string, stat: fs.Stats): TranscriptActiveCache {
   let entry = activeMem.get(tp);
   if (!entry || entry.size !== stat.size || entry.mtimeMs !== stat.mtimeMs) {
     entry = scanTranscriptActive(tp, stat);
-    if (activeMem.size >= 32) activeMem.clear();
+    if (activeMem.size >= 128) activeMem.clear();
     activeMem.set(tp, entry);
   }
-  if (entry.baseMs === null) return null;
-  let total = entry.baseMs;
+  return entry;
+}
+
+function collectTranscriptIntervals(
+  tp: string,
+  stat: fs.Stats,
+  now: number,
+  visited: Set<string>,
+  depth: number,
+  budget: { remaining: number },
+): TimeInterval[] | null {
+  const key = path.resolve(tp);
+  if (visited.has(key) || depth > MAX_SUBAGENT_DEPTH || budget.remaining <= 0) return null;
+  visited.add(key);
+  budget.remaining--;
+
+  const entry = getCachedTranscriptActive(tp, stat);
+  if (!entry.valid) return null;
+
+  const out: TimeInterval[] = entry.intervals.slice();
   if (
     entry.lastType === 'PLANNER_RESPONSE' &&
     entry.lastTs !== null &&
@@ -342,9 +507,49 @@ function computeTranscriptActiveDuration(tp: string, stat: fs.Stats, now: number
     stat.mtimeMs <= now + 5000 &&
     stat.mtimeMs - entry.lastTs <= MAX_ACTIVE_GAP_MS
   ) {
-    total += stat.mtimeMs - entry.lastTs;
+    out.push([entry.lastTs, stat.mtimeMs]);
   }
-  return total;
+
+  for (let i = 0; i < entry.subagents.length; i++) {
+    const ref = entry.subagents[i];
+    const child = depth < MAX_SUBAGENT_DEPTH && budget.remaining > 0 ? resolveSubagentTranscript(tp, ref) : null;
+    const childIntervals = child ? collectTranscriptIntervals(child.path, child.stat, now, visited, depth + 1, budget) : null;
+    if (childIntervals !== null) {
+      for (let j = 0; j < childIntervals.length; j++) out.push(childIntervals[j]);
+    } else {
+      for (let j = 0; j < entry.fallbackSpans.length; j++) {
+        const sp = entry.fallbackSpans[j];
+        if (sp.id === ref.id && sp.end > sp.start && sp.end - sp.start <= MAX_SUBAGENT_FALLBACK_GAP_MS) {
+          out.push([sp.start, sp.end]);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function mergeIntervalsDurationMs(intervals: TimeInterval[]): number {
+  if (intervals.length === 0) return 0;
+  if (intervals.length === 1) return Math.max(0, intervals[0][1] - intervals[0][0]);
+  intervals.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  let total = 0;
+  let curStart = intervals[0][0], curEnd = intervals[0][1];
+  for (let i = 1; i < intervals.length; i++) {
+    const [s, e] = intervals[i];
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  return total + (curEnd - curStart);
+}
+
+function computeTranscriptActiveDuration(tp: string, stat: fs.Stats, now: number): number | null {
+  const intervals = collectTranscriptIntervals(tp, stat, now, new Set(), 0, { remaining: MAX_SUBAGENT_FILES });
+  return intervals === null ? null : mergeIntervalsDurationMs(intervals);
 }
 
 export function getTranscriptActiveDurationMs(tp: string | null | undefined, now = Date.now()): number | null {
